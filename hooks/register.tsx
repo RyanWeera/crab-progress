@@ -11,7 +11,6 @@ import { CHANGE_MS, MOVING, autoRatio, isIcedNow, isLong, pickOutfit, roamAt, wi
 import {
   HEADER_H,
   LINE_H,
-  ROW_H as AGENT_ROW_H,
   agentLine,
   agentSvg,
   compactSvg,
@@ -21,12 +20,21 @@ import {
   gridSvg,
   gridTiles,
   headerSvg,
+  indentOf,
+  mainHeight,
+  mainLine,
+  mainOf,
+  mainSvg,
   modelName,
+  roleName,
+  rowHeight,
   sameTask,
   summaryOf,
   totals,
+  treeRows,
   windowOf,
 } from './agents'
+import type { Line, TreeRow } from './agents'
 
 const BLANK: Sess = { busy: false, startedAt: 0, lastActive: 0, doneAt: 0, tools: 0, edits: 0, prompt: '', lastTool: '', end: '' }
 const FLAT: Bar = { from: 0, to: 0, at: 0, ref: 0, movedAt: 0, bigAt: 0 }
@@ -37,6 +45,8 @@ const look = atom({ plugin: 'crab-progress', key: 'look' } as const, { outfit: '
 const now = atom({ plugin: 'crab-progress', key: 'now' } as const, 0)
 const bar = atom({ plugin: 'crab-progress', key: 'bar' } as const, FLAT)
 const char = atom({ plugin: 'crab-progress', key: 'char' } as const, 'claude')
+// Counts clicks on a settings switch, only to redraw the panel; the switches are in $.store, shared by all sessions.
+const flips = atom({ plugin: 'crab-progress', key: 'flips' } as const, 0)
 const agents = atom({ plugin: 'crab-progress', key: 'agents' } as const, [])
 const panel = atom({ plugin: 'crab-progress', key: 'panel' } as const, { isCompact: false, isDoneCollapsed: false })
 const files = atom({ plugin: 'crab-progress', key: 'files' } as const, { at: 0, names: [], paths: [] })
@@ -45,6 +55,10 @@ const fx = atom({ plugin: 'crab-progress', key: 'fx' } as const, { kind: '', at:
 const TOOL = 'mcp__crab-progress__progress'
 const STEP_TOOL = 'mcp__crab-progress__step'
 const PANE = 'crab-agents'
+const SETTINGS = 'crab-settings' // opened by the cog in to/hooks/register.tsx
+const AUTO_REPLY = 'You are an autonomous system. Make the best decision based on previous history with the user.'
+const AUTO_NOTE =
+  "This reply was sent automatically by the user's Autonomous setting; the user did not see the question. It is not approval for an action that needs the user's permission: leave that action undone and report it."
 const MAX_AGENTS = 200
 const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Glob', 'Grep'])
 const DIG_ACTIVE_MS = 8_000
@@ -220,10 +234,29 @@ async function togglePane($: EngineInterface): Promise<boolean> {
   return true
 }
 
+async function isAutonomous($: EngineInterface): Promise<boolean> {
+  return (await $.store.get('isAutonomous')) === true
+}
+
+async function flipAutonomous($: EngineInterface): Promise<void> {
+  await $.store.set('isAutonomous', !(await isAutonomous($)))
+  await update($, flips, n => n + 1)
+}
+
 async function switchTo($: EngineInterface, name: Character): Promise<{ text: string }> {
   await update($, char, () => name)
   await $.store.set('mascot', name)
   return { text: name === 'claude' ? 'Mascot is back to the crab.' : `Mascot is now the ${name}.` }
+}
+
+const foldMark = (isFolded: boolean): string => (isFolded ? '\u25b8' : '\u25be')
+
+// Folds one agent's own subagents away, or shows them again; 'main' is the main chat.
+async function toggleFold($: EngineInterface, id: string): Promise<void> {
+  await update($, panel, prev => {
+    const folded = prev.folded ?? []
+    return { ...prev, folded: folded.includes(id) ? folded.filter(f => f !== id) : [...folded, id] }
+  })
 }
 
 // `roam` is set while nothing is happening: he strolls about the empty bar on his own.
@@ -390,6 +423,11 @@ export const register: Register = (on, options) => {
     return { result: `ok: ${next && next.total ? Math.round((next.done / next.total) * 100) : 0}%` }
   })
 
+  // Autonomous setting: answers Claude's own questions. Another mod's $.ui.ask is that mod's confirmation, left to the person.
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    if (next.origin.plugin !== 'engine' || !(await isAutonomous($))) return next(e)
+    return { result: { questions: e.questions, answers: Object.fromEntries(e.questions.map(q => [q.question, AUTO_REPLY])) }, context: [AUTO_NOTE] }
+  })
   on('tool.call', async ($, e, next) => {
     const at = await $.clock.now()
     if (FILE_TOOLS.has(e.tool)) {
@@ -504,8 +542,8 @@ export const register: Register = (on, options) => {
             ...(fallback && usage
               ? {
                   model: usage.model || a.model,
-                  tokens: usage.input_tokens + usage.output_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens,
-                  costUsd: costOf(usage.model || a.model, usage, false),
+                  tokens: a.tokens + usage.input_tokens + usage.output_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens,
+                  costUsd: a.costUsd + costOf(usage.model || a.model, usage, false),
                 }
               : {}),
           }
@@ -538,10 +576,19 @@ export const register: Register = (on, options) => {
     if (started.deny !== undefined) return started
     const at = await $.clock.now()
     await update($, agents, list => {
+      // A resumed run keeps its row: who started it, since when, and what it has cost so far.
+      const resumed = e.resume && list.find(a => a.agentId !== undefined && a.agentId === started.agentId)
+      if (resumed) {
+        const run: AgentRun = { ...resumed, model: started.model, contextMax: windowOf(started.model), status: 'running', endedAt: undefined, round: resumed.round + 1 }
+        // A finished plan is over; one that was cut short goes on.
+        if ((run.stepDone ?? 0) >= (run.stepTotal ?? 0)) run.stepDone = run.stepTotal = run.stepNote = undefined
+        return [...list.filter(a => a !== resumed), run]
+      }
       const round = 1 + list.filter(a => e.description && sameTask(a.description, e.description)).length
       const run: AgentRun = {
         id: started.agentId ?? e.tool_use_id,
         agentId: started.agentId,
+        parentId: e.parentAgentId,
         type: e.subagentType,
         description: e.description,
         model: started.model,
@@ -602,8 +649,14 @@ export const register: Register = (on, options) => {
     const character = await read($, char)
     const touched = await read($, files)
     const isDigging = touched.at > 0 && at - touched.at <= DIG_ACTIVE_MS
-    const running = list.filter(a => a.status === 'running').reverse()
-    const finished = list.filter(a => a.status !== 'running').reverse()
+    const folded = p.folded ?? []
+    const isMainFolded = folded.includes('main')
+    const rows = treeRows(list, folded)
+    const main = mainOf(list, rows, await read($, sess), await read($, run), (await read($, look)).outfit, isMainFolded)
+    const live = isMainFolded ? [] : rows.filter(r => r.isLive)
+    const finished = isMainFolded ? [] : rows.filter(r => !r.isLive)
+    const shownDone = p.isDoneCollapsed ? [] : finished
+    const doneBranches = finished.filter(r => r.depth === 0).length
     const t = totals(list, at)
 
     const toggleCompact = (
@@ -612,7 +665,7 @@ export const register: Register = (on, options) => {
     const toggleDone = (
       <Button
         key="done"
-        label={`${p.isDoneCollapsed ? '\u25b8' : '\u25be'} Finished \u00b7 ${finished.length}`}
+        label={`${foldMark(p.isDoneCollapsed)} Finished \u00b7 ${doneBranches}`}
         plain
         onPress={() => update($, panel, prev => ({ ...prev, isDoneCollapsed: !prev.isDoneCollapsed }))}
       />
@@ -630,9 +683,24 @@ export const register: Register = (on, options) => {
           </Box>
         )
       }
-      const shownDone = p.isDoneCollapsed ? 0 : finished.length
-      const lines = 1 + (list.length === 0 ? 1 : 0) + (running.length > 0 ? 1 : 0) + (finished.length > 0 ? 1 : 0)
-      const gridH = (isDigging ? DIG_H : 0) + HEADER_H + lines * LINE_H + (running.length + shownDone) * AGENT_ROW_H
+      const lines = 1 + (list.length === 0 ? 1 : 0) + (finished.length > 0 ? 1 : 0)
+      const gridH = (isDigging ? DIG_H : 0) + HEADER_H + lines * LINE_H + mainHeight(W) + [...live, ...shownDone].reduce((sum, r) => sum + rowHeight(W, r), 0)
+      const step = indentOf(W, rows)
+      // An Svg takes no presses: the fold button lies over the corner its card leaves free.
+      const card = (id: string, source: string, alt: string, height: number, fold: boolean | null) => (
+        <Box key={id} alignSelf="flex-start">
+          <Svg source={source} alt={alt} width={W} height={height} />
+          {fold !== null && (
+            <Box position="absolute" top={0} right={1}>
+              <Button key={`fold-${id}`} label={foldMark(fold)} plain onPress={() => toggleFold($, id)} />
+            </Box>
+          )}
+        </Box>
+      )
+      const agentCard = (r: TreeRow) => {
+        const about = `${roleName(r.run, r.childCount > 0)}, ${modelName(r.run.model)}, ${r.run.status === 'running' ? 'running' : 'finished'}`
+        return card(r.run.id, agentSvg(W, r, at, character, step), `${r.run.description}: ${about}`, rowHeight(W, r), r.childCount > 0 ? r.isFolded : null)
+      }
       return (
         <Box flexDirection="column">
           {gridTiles(gridH).map((tileH, i) => (
@@ -642,47 +710,76 @@ export const register: Register = (on, options) => {
             {isDigging && <Svg source={digSvg(at, touched.names, character)} alt="Claude digging through files" width={DIG_W} height={DIG_H} />}
             <Svg source={headerSvg(W, at, t)} alt={summaryOf(t)} width={W} height={HEADER_H} />
             {toggleCompact}
+            {card('main', mainSvg(W, main, at, character, step), `${main.title}: main chat, ${main.doneCount} of ${main.childCount} subagents completed`, mainHeight(W), main.childCount > 0 ? isMainFolded : null)}
             {list.length === 0 && <Text dimColor>No subagents yet.</Text>}
-            {running.length > 0 && <Text dimColor>{`Running \u00b7 ${running.length}`}</Text>}
-            {running.map(a => (
-              <Svg key={a.id} source={agentSvg(W, a, at, character)} alt={`${a.description}: ${modelName(a.model)}, running`} width={W} height={AGENT_ROW_H} />
-            ))}
+            {live.map(agentCard)}
             {finished.length > 0 && toggleDone}
-            {!p.isDoneCollapsed &&
-              finished.map(a => (
-                <Svg key={a.id} source={agentSvg(W, a, at, character)} alt={`${a.description}: ${modelName(a.model)}, finished`} width={W} height={AGENT_ROW_H} />
-              ))}
+            {shownDone.map(agentCard)}
           </Box>
         </Box>
       )
     }
 
-    // Terminal: the same rows in text.
+    // Terminal: the same tree in text.
     const cols = Math.max(24, e.props.bodyColumns || 40)
     const barW = Math.max(6, Math.min(20, cols - 34))
-    const row = (a: AgentRun) => {
-      const l = agentLine(a, at)
-      return (
-        <Box key={a.id} flexDirection="column" marginBottom={1}>
+    const lineRow = (id: string, l: Line, fold: boolean | null) => (
+      <Box key={id} flexDirection="column">
+        <Box flexDirection="row">
+          <Text dimColor>{l.first}</Text>
+          {fold !== null && <Button key={`fold-${id}`} label={`${foldMark(fold)} `} plain onPress={() => toggleFold($, id)} />}
           <Text bold wrap="truncate-end">{l.title}</Text>
-          <Text dimColor wrap="truncate-end">{l.meta}</Text>
-          <Text wrap="truncate-end">
-            <Text color="#D97757">{ctxBar(l.progress === null ? l.ctx : l.progress * 100, barW)}</Text>
-            <Text dimColor>{` ${l.stats}`}</Text>
-          </Text>
         </Box>
-      )
-    }
+        <Text dimColor wrap="truncate-end">{l.next + l.meta}</Text>
+        <Text wrap="truncate-end">
+          <Text dimColor>{l.next}</Text>
+          <Text color={l.color}>{ctxBar(l.pct, barW)}</Text>
+          <Text dimColor>{` ${l.stats}`}</Text>
+        </Text>
+      </Box>
+    )
+    const row = (r: TreeRow) => lineRow(r.run.id, agentLine(r, at), r.childCount > 0 ? r.isFolded : null)
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between">
           <Text dimColor>{summaryOf(t)}</Text>
           {toggleCompact}
         </Box>
+        {!p.isCompact && lineRow('main', mainLine(main), main.childCount > 0 ? isMainFolded : null)}
         {list.length === 0 && <Text dimColor>No subagents yet.</Text>}
-        {!p.isCompact && running.map(row)}
+        {!p.isCompact && live.map(row)}
         {finished.length > 0 && toggleDone}
-        {!p.isCompact && !p.isDoneCollapsed && finished.map(row)}
+        {!p.isCompact && shownDone.map(row)}
+      </Box>
+    )
+  })
+
+  // Another mod adds its own rows with a ui.render hook on
+  // { component: 'Pane', plugin: '*', requestId: 'crab-settings' }.
+  on('ui.render', { component: 'Pane', requestId: SETTINGS }, async ($, e, next) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const current = await read($, char)
+    await read($, flips)
+    const isAuto = await isAutonomous($)
+    const drawn = await Promise.resolve(next(e)).catch(() => null)
+    const others = drawn && typeof drawn === 'object' && (drawn as { type?: string }).type !== 'engine' ? drawn : null
+    return (
+      <Box flexDirection="column" rowGap={1}>
+        <Text bold>Mascot</Text>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap={1}>
+          {CHARACTERS.map(name => (
+            <Button key={`mascot-${name}`} label={name === 'claude' ? 'crab' : name} variant={name === current ? 'primary' : 'secondary'} onPress={() => switchTo($, name)} />
+          ))}
+        </Box>
+        <Box flexDirection="row" justifyContent="space-between" gap={2}>
+          <Box flexDirection="column">
+            <Text bold>Autonomous</Text>
+            <Text dimColor>{isAuto ? 'On. Questions from Claude are answered for you.' : 'Off. Claude waits for your answer.'}</Text>
+            <Text dimColor>Applies to all sessions. Permission prompts still come to you.</Text>
+          </Box>
+          <Button key="autonomous" label={isAuto ? 'Turn off' : 'Turn on'} variant={isAuto ? 'secondary' : 'primary'} onPress={() => flipAutonomous($)} />
+        </Box>
+        {others}
       </Box>
     )
   })

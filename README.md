@@ -64,8 +64,9 @@ in the crab's style, under the progress row:
 - Idle sessions stand still and redraw rarely, and session switches do not wait on its reads.
 
 ### A subagents panel (`/agents-info`)
-- Cost, tokens and time up top, then one row per subagent with model, effort, context use, cost,
-  elapsed time and its own progress bar. Each row's mascot dresses for what that agent is doing and
+- Cost, tokens and time up top, then a tree: the main chat first, and every subagent under the agent
+  that started it. Each card has a role badge, status, model, effort, context use, cost, elapsed time
+  and its own progress bar. Parents fold. Each row's mascot dresses for what that agent is doing and
   cheers, then idles, when it finishes.
 
 ### A file tree (`/filetree`)
@@ -77,7 +78,7 @@ in the crab's style, under the progress row:
   grid, so it lines up with the rows and scrolls with them.
 
 ### Characters (`/mascot`)
-`/mascot claude`, `frog`, `creeper`, `slime`, `robot` or `cat` (or `/frog`, `/creeper`, ...). Every
+`/mascot claude`, `frog`, `creeper`, `slime`, `robot`, `cat` or `chibi` (or `/frog`, `/creeper`, ...). Every
 costume and animation works on every character, and your pick is remembered.
 
 ## Install
@@ -180,8 +181,9 @@ claude plugin uninstall crab-progress@crab-progress
 
 | Command | What it does |
 |---|---|
-| `/mascot <name>` | Switch character: `claude`, `frog`, `creeper`, `slime`, `robot`, `cat`. `/mascot list` shows them. |
-| `/frog` `/creeper` `/slime` `/robot` `/cat` | Shortcuts for `/mascot <name>`. |
+| ⚙ in the band | Open the settings panel: pick the mascot, turn on Autonomous (Claude's questions are answered for you; permission prompts are not), plus switches other mods add. |
+| `/mascot <name>` | Switch character: `claude`, `frog`, `creeper`, `slime`, `robot`, `cat`, `chibi`. `/mascot list` shows them. |
+| `/frog` `/creeper` `/slime` `/robot` `/cat` `/chibi` | Shortcuts for `/mascot <name>`. |
 | `/agents-info` | Show or hide the subagents panel. |
 | `/filetree [path]` | Show the file tree (no path: the current directory). |
 

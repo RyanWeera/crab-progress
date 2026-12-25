@@ -3,7 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import { CHARACTERS, ITEM_COLOR, crabCss, crabSvg } from './crab'
 import { digSvg } from './dig'
 import { IDLE_LOOP_MS, IDLE_SCRIPT, MOVING, autoRatio, isCacheCold, isIcedNow, pickOutfit, roamAt, winPose } from './classify'
-import { agentSvg, outfitFor } from './agents'
+import { agentSvg, compactSvg, mainOf, mainSvg, outfitFor, roleName, totals, treeRows } from './agents'
 import { NO_PYTHON_REASON, checkpointPathFrom, dashboardFailed, freshHandoff, handoffFromMessages, isStubCheckpoint, prepareHandoff, type HandoffPort, type Msg } from './to/src/actions.ts'
 import { NOT_FOUND, findTokenOptimizerRoot, gather, resetLauncher, type DataIo } from './to/hooks/data.ts'
 import type { AgentRun, Sess } from '../types'
@@ -54,8 +54,8 @@ const agent = (p: Partial<AgentRun>): AgentRun => ({
 
 test('agent rows wear the chosen character and animate', () => {
   for (const c of CHARACTERS) {
-    const running = agentSvg(300, agent({}), 5_000, c)
-    expect(running).toContain('walk')
+    const running = agentSvg(300, treeRows([agent({})])[0]!, 5_000, c, 14)
+    if (c !== 'chibi') expect(running).toContain('walk')
     expect(running).toContain('<rect')
   }
   // finished: cheers first, then idles through other poses
@@ -80,6 +80,172 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.unmount()
   })
 }
+
+const shape = (list: AgentRun[], folded?: string[]): string[] => treeRows(list, folded).map(r => `${'-'.repeat(r.depth)}${r.run.id}`)
+
+test('the tree sets each agent under the one that started it', () => {
+  const list = [
+    agent({ id: 'old', status: 'done', startedAt: 1 }),
+    agent({ id: 'lead', status: 'done', startedAt: 2, costUsd: 1 }),
+    agent({ id: 'late', startedAt: 9 }),
+    agent({ id: 'b', parentId: 'lead', startedAt: 5, costUsd: 0.5 }),
+    agent({ id: 'a', parentId: 'lead', status: 'done', startedAt: 4, costUsd: 0.25 }),
+    agent({ id: 'a1', parentId: 'a', status: 'failed', startedAt: 6, costUsd: 0.125 }),
+    agent({ id: 'orphan', parentId: 'trimmed', startedAt: 7 }),
+  ]
+  // A finished lead stays among the live ones while a subagent of it runs.
+  expect(shape(list)).toEqual(['lead', '-a', '--a1', '-b', 'orphan', 'late', 'old'])
+  const [lead, a, a1, b] = treeRows(list)
+  expect(lead).toMatchObject({ childCount: 2, doneCount: 1, treeCost: 1.875, isLive: true, isLast: false, lines: [] })
+  expect(a).toMatchObject({ childCount: 1, doneCount: 0, treeCost: 0.375, isLast: false, lines: [true] })
+  expect(a1).toMatchObject({ isLast: true, lines: [true, true] })
+  expect(b).toMatchObject({ isLast: true, lines: [true], childCount: 0 })
+  expect(treeRows(list).at(-1)?.isLive).toBe(false)
+  // Folding hides everything beneath, and the row still counts it.
+  expect(shape(list, ['lead'])).toEqual(['lead', 'orphan', 'late', 'old'])
+  expect(treeRows(list, ['lead'])[0]).toMatchObject({ isFolded: true, childCount: 2, treeCost: 1.875 })
+})
+
+test('a cycle of parents still draws every agent once', () => {
+  expect(shape([agent({ id: 'self', parentId: 'self' })])).toEqual(['self'])
+  const list = [agent({ id: 'x', parentId: 'y' }), agent({ id: 'y', parentId: 'x' }), agent({ id: 'z', parentId: 'y' })]
+  expect(shape(list)).toEqual(['x', 'y', '-z'])
+})
+
+test('roles come from the type first, then the brief, then the type name', () => {
+  const name = (type: string, description = '', lead = false): string => roleName(agent({ type, description }), lead)
+  expect(name('task-orchestrator', 'Test it')).toBe('Orchestrator')
+  expect(name('general-purpose', 'Fix it', true)).toBe('Orchestrator')
+  expect(name('Explore')).toBe('Research')
+  expect(name('agent-skills:test-engineer')).toBe('Testing')
+  expect(name('code-reviewer', 'Build it')).toBe('Review')
+  expect(name('build-error-resolver')).toBe('Build')
+  expect(name('general-purpose', 'Fix the latest tests')).toBe('Development')
+  expect(name('general-purpose', 'Design the badge, then build it')).toBe('Design')
+  expect(name('doc-updater')).toBe('Docs')
+  expect(name('statusline-setup')).toBe('Statusline Setup')
+})
+
+test('the bar, the percent and the words on a card agree', () => {
+  const draw = (list: AgentRun[], width = 760): string => agentSvg(width, treeRows(list)[0]!, 5_000, 'claude', 20)
+  const kids = [agent({ id: 'k1', parentId: 'a1', status: 'done' }), agent({ id: 'k2', parentId: 'a1' })]
+  expect(draw([agent({}), ...kids])).toContain('1/2 completed')
+  expect(draw([agent({}), ...kids])).toContain('50%<')
+  // no steps and no subagents: the bar shows context, and claims no percent
+  expect(draw([agent({})])).not.toMatch(/completed|\d%</)
+  // finished before its last step was reported: 100%, without "2/3" beside it
+  const done = draw([agent({ status: 'done', endedAt: 1, stepDone: 2, stepTotal: 3 })])
+  expect(done).toContain('100%<')
+  expect(done).not.toContain('2/3')
+
+  const s = busy({ prompt: 'Make the  panel a tree' })
+  const list = [agent({ status: 'done' }), agent({ id: 'a2' }), agent({ id: 'a3', parentId: 'a2' })]
+  const main = mainOf(list, treeRows(list), s, null, 'coding', false)
+  expect(main).toMatchObject({ title: 'Make the panel a tree', isRunning: true, childCount: 2, doneCount: 1 })
+  const drawn = mainSvg(760, main, 5_000, 'claude', 20)
+  expect(drawn).toContain('1/2 completed')
+  expect(drawn).toContain('50%<')
+  // An explicit plan of the main chat is the better number, for the words as well.
+  const planned = mainSvg(760, mainOf(list, treeRows(list), s, { title: 'plan', done: 3, total: 4 }, 'coding', false), 5_000, 'claude', 20)
+  expect(planned).toContain('3/4 steps')
+  expect(planned).toContain('75%<')
+  expect(mainOf([], [], busy({ busy: false }), null, 'idle', false)).toMatchObject({ title: 'Main chat', isRunning: false })
+})
+
+test('the drawings stay under the size the app accepts', () => {
+  const list = Array.from({ length: 60 }, (_, i) => agent({ id: `a${i}`, parentId: i % 3 ? `a${i - 1}` : undefined, description: 'Cook a very long description '.repeat(20) }))
+  for (const c of CHARACTERS) {
+    expect(compactSvg(900, list, 5_000, totals(list, 5_000), c).length).toBeLessThan(131_072)
+    for (const r of treeRows(list).slice(0, 3)) expect(agentSvg(900, r, 5_000, c, 30).length).toBeLessThan(131_072)
+  }
+})
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`${surface}: a spawn inside a subagent draws under it, folds away, and a resume keeps the row`, async ($, on) => {
+    const clock = mock.clock(on, { now: 1_000_000 })
+    on('agent.spawn', (_, e) => ({ model: 'claude-opus-5-5', agentId: e.resume?.agentId ?? e.description }) as never)
+    on('turn.complete', () => ({ text: '' }) as never)
+    const spawn = (description: string, parentAgentId?: string, more = {}): Promise<unknown> =>
+      $.agent.spawn({ prompt: 'go', description, subagentType: 'general-purpose', parentAgentId, ...more } as never)
+    await spawn('lead')
+    await spawn('worker', 'lead')
+    await spawn('stray', 'gone')
+    const usage = { model: 'claude-opus-5-5', input_tokens: 1_000_000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+    await $.turn.complete({ agentId: 'worker', reason: 'answer', answer: 'ok', usage } as never)
+    await clock.advance(60_000)
+    await spawn('worker', undefined, { resume: { agentId: 'worker' } })
+
+    // The panel starts out as an older version stored it, without `folded`.
+    const props = { title: '', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } as never
+    const ui = await $.ui.mount({ plugin: 'crab-progress', surface, component: 'Pane', requestId: 'crab-agents', props })
+    const seen = async (): Promise<string[]> => {
+      const found = surface === 'desktop' ? (await ui.findAll({ type: 'Svg' })).map(n => String(n.props.alt)) : (await ui.findAll({ type: 'Text' })).filter(n => n.props.bold).map(n => String(n.text))
+      return ['lead', 'worker', 'stray'].filter(name => found.some(f => f.startsWith(name))).sort((x, y) => found.findIndex(f => f.startsWith(x)) - found.findIndex(f => f.startsWith(y)))
+    }
+    expect(await seen()).toEqual(['lead', 'worker', 'stray'])
+    if (surface === 'desktop') {
+      const worker = (await ui.findAll({ type: 'Svg' })).find(n => String(n.props.alt).startsWith('worker'))
+      const source = String(worker?.props.source)
+      expect(source).toContain('Running')
+      // 1M input tokens before the resume, and the clock still counts from the first start
+      expect(source).toContain('$4.00')
+      expect(source).toContain('1:00')
+      expect(source).toContain('round 2')
+    }
+    await ui.press({ key: 'fold-lead' })
+    expect(await seen()).toEqual(['lead', 'stray'])
+    await ui.press({ key: 'fold-lead' })
+    expect(await seen()).toEqual(['lead', 'worker', 'stray'])
+    await ui.press({ key: 'fold-main' })
+    expect(await seen()).toEqual([])
+    await ui.unmount()
+  })
+}
+
+test('the cog opens the settings panel, which switches the mascot and keeps rows of other mods', async ($, on) => {
+  mock.store(on)
+  mock.clock(on, { now: 1_000_000 })
+  const opened: unknown[] = []
+  on('ui.open', (_, e) => {
+    opened.push([e.id, e.placement])
+    return { value: { isPlaced: true } }
+  })
+  on('ui.render', { component: 'Pane', requestId: 'crab-settings' }, ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>row of another mod</Text>
+  })
+  const band = await $.ui.mount({ plugin: 'crab-progress', surface: 'desktop', ...BAND })
+  await band.press({ key: 'settings' })
+  expect(opened).toEqual([['crab-settings', 'full']])
+  await band.unmount()
+  const props = { title: '', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } as never
+  const ui = await $.ui.mount({ plugin: 'crab-progress', surface: 'desktop', component: 'Pane', requestId: 'crab-settings', props })
+  expect(await ui.find({ text: /row of another mod/ })).toBeDefined()
+  await ui.press({ key: 'mascot-frog' })
+  expect((await ui.find({ key: 'mascot-frog' }))?.props.variant).toBe('primary')
+  await ui.unmount()
+})
+
+test('Autonomous answers questions only while it is on, and leaves other tools alone', async ($, on) => {
+  mock.store(on)
+  mock.clock(on, { now: 1_000_000 })
+  on('tool.call', () => ({ result: 'reached the person' }) as never)
+  const ask = { tool: 'AskUserQuestion', questions: [{ question: 'Which one?', header: 'Pick', multiSelect: false, options: [{ label: 'A', description: '' }, { label: 'B', description: '' }] }] } as never
+  expect(await $.tool.call(ask)).toMatchObject({ result: 'reached the person' })
+
+  const props = { title: '', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } as never
+  const ui = await $.ui.mount({ plugin: 'crab-progress', surface: 'desktop', component: 'Pane', requestId: 'crab-settings', props })
+  await ui.press({ key: 'autonomous' })
+  expect((await ui.find({ key: 'autonomous' }))?.props.label).toBe('Turn off')
+  expect(await $.tool.call(ask)).toMatchObject({
+    result: { answers: { 'Which one?': 'You are an autonomous system. Make the best decision based on previous history with the user.' } },
+  })
+  expect(await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).toMatchObject({ result: 'reached the person' })
+
+  await ui.press({ key: 'autonomous' })
+  expect(await $.tool.call(ask)).toMatchObject({ result: 'reached the person' })
+  await ui.unmount()
+})
 
 test('the dig scene shows the touched files for every character', () => {
   for (const c of CHARACTERS) {

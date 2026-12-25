@@ -1,12 +1,12 @@
-import type { AgentRun, Character, Outfit } from '../types'
-import { ITEM_COLOR, ITEM_DEST, crabCss, crabSvg } from './crab'
+import type { AgentRun, Character, Outfit, Run, Sess } from '../types'
+import * as chibi from './chibi'
+import { CRAB_H, CRAB_W, ITEM_COLOR, ITEM_DEST, crabCss, crabSvg } from './crab'
 import { CHANGE_MS, pickOutfit } from './classify'
 
 // Subagent panel drawing, ported from savvy-progress (MIT, JohnnyVizz/claude-kit) into this
 // mod. Pure functions only: the hooks that feed it live in register.tsx.
 
 const FONT = "-apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI',sans-serif"
-export const ROW_H = 66
 export const LINE_H = 24
 const GRID_STEP = 16
 const GRID_TILE = 4096
@@ -66,10 +66,6 @@ export const modelName = (id: string): string => {
   if (!family) return id.replace(/^claude-/, '').replace(/\[.*\]$/, '') || '—'
   return `${family.charAt(0).toUpperCase()}${family.slice(1).toLowerCase()} ${major}${minor ? '.' + minor : ''}`
 }
-
-const FAMILY_COLOR: Record<string, string> = { fable: '#7F77DD', mythos: '#7F77DD', opus: '#D85A30', sonnet: '#378ADD', haiku: '#1D9E75' }
-const familyOf = (model: string): string => /(fable|mythos|opus|sonnet|haiku)/i.exec(model)?.[1]?.toLowerCase() ?? 'other'
-const colorOf = (a: AgentRun): string => FAMILY_COLOR[familyOf(a.model)] ?? '#888780'
 
 // What a running agent looks like follows the task: its brief and the tools it is using.
 export const taskOutfit = (a: AgentRun, at: number): Outfit =>
@@ -159,25 +155,127 @@ export const totals = (list: AgentRun[], at: number) => {
 }
 export type Totals = ReturnType<typeof totals>
 
-const progressOf = (a: AgentRun): number | null => {
-  if (a.status === 'done') return 1
-  if (a.stepTotal) return Math.min(1, (a.stepDone ?? 0) / a.stepTotal)
-  return null
+// --- who manages whom ------------------------------------------------------
+
+export type TreeRow = {
+  run: AgentRun
+  /** 0 for an agent the main chat started. */
+  depth: number
+  childCount: number
+  /** Direct subagents that completed. */
+  doneCount: number
+  isFolded: boolean
+  /** The last of its siblings: its connector turns the corner and ends. */
+  isLast: boolean
+  /** For each level above it, whether that level's line goes on past this row. */
+  lines: boolean[]
+  /** Its own cost and that of everything beneath it. */
+  treeCost: number
+  /** False when nothing in its whole top-level branch is running: it goes under Finished. */
+  isLive: boolean
 }
+
+// The agents as an ordered tree, live branches first. An agent whose parent is not in the list
+// (trimmed away, or stored by an older version) counts as started by the main chat, and so does
+// each member of a cycle.
+export const treeRows = (list: AgentRun[], folded: readonly string[] = []): TreeRow[] => {
+  const byId = new Map(list.map(a => [a.id, a]))
+  const isInCycle = (a: AgentRun): boolean => {
+    const seen = new Set<string>()
+    for (let up = a.parentId; up !== undefined && !seen.has(up); up = byId.get(up)?.parentId) {
+      if (up === a.id) return true
+      seen.add(up)
+    }
+    return false
+  }
+  const roots: AgentRun[] = []
+  const under = new Map<string, AgentRun[]>()
+  for (const a of [...list].sort((x, y) => x.startedAt - y.startedAt)) {
+    const parent = a.parentId !== undefined && byId.has(a.parentId) && !isInCycle(a) ? a.parentId : undefined
+    if (parent === undefined) roots.push(a)
+    else under.set(parent, [...(under.get(parent) ?? []), a])
+  }
+  const kidsOf = (a: AgentRun): AgentRun[] => under.get(a.id) ?? []
+  const isLive = (a: AgentRun): boolean => a.status === 'running' || kidsOf(a).some(isLive)
+  const costUnder = (a: AgentRun): number => kidsOf(a).reduce((sum, k) => sum + costUnder(k), a.costUsd)
+  const rows: TreeRow[] = []
+  const add = (siblings: AgentRun[], lines: boolean[], live: boolean): void =>
+    siblings.forEach((run, i) => {
+      const kids = kidsOf(run)
+      const isLast = i === siblings.length - 1
+      const isFolded = kids.length > 0 && folded.includes(run.id)
+      const doneCount = kids.filter(k => k.status === 'done').length
+      rows.push({ run, depth: lines.length, childCount: kids.length, doneCount, isFolded, isLast, lines, treeCost: costUnder(run), isLive: live })
+      if (!isFolded) add(kids, [...lines, !isLast], live)
+    })
+  add(roots.filter(isLive), [], true)
+  // The branch that started last comes first, as nobody scrolls down for the newest result.
+  add(roots.filter(a => !isLive(a)).reverse(), [], false)
+  return rows
+}
+
 const ctxOf = (a: AgentRun): number => (a.contextMax ? Math.min(100, Math.round((a.contextTokens / a.contextMax) * 100)) : 0)
 
+// The small print of a row: what it runs on, and what it has used.
+const factsOf = (a: AgentRun): string => [modelName(a.model), a.effort, a.round > 1 ? `round ${a.round}` : ''].filter(Boolean).join(` ${DOT} `)
+const statsOf = ({ run: a, childCount, treeCost }: TreeRow, at: number): string =>
+  `ctx ${ctxOf(a)}% ${DOT} ${fmtTokens(a.contextTokens)} ${DOT} ${APPROX}${fmtCost(a.costUsd)}${childCount > 0 ? ` (${APPROX}${fmtCost(treeCost)} total)` : ''} ${DOT} ${fmtTime(elapsed(a, at))}`
+
 export const summaryOf = (t: Totals): string => `${APPROX}${fmtCost(t.cost)}, ${fmtTokens(t.tokens)} tokens, ${fmtTime(t.time)}`
+
+// --- roles -----------------------------------------------------------------
+
+type Tone = [light: string, dark: string]
+type RoleKind = { label: string; tone: Tone; icon: string; pose?: chibi.ChibiPose }
+
+// Icons are strokes in a 12 px box.
+const ROLES = {
+  orchestrator: { label: 'Orchestrator', tone: ['#B9540F', '#F08A3C'], icon: 'M1.5 9.5V3.5l2.7 2L6 1.8l1.8 3.7 2.7-2v6z', pose: 'boss' },
+  research: { label: 'Research', tone: ['#8A34C9', '#B26BF2'], icon: 'M8.2 5a3.2 3.2 0 1 1-6.4 0 3.2 3.2 0 0 1 6.4 0zM7.4 7.4l3.1 3.1', pose: 'laptop' },
+  development: { label: 'Development', tone: ['#1F66C9', '#5A9BF6'], icon: 'M3.8 3L.9 6l2.9 3M8.2 3l2.9 3-2.9 3M6.9 2L5.1 10', pose: 'wrench' },
+  testing: { label: 'Testing', tone: ['#177A4F', '#45BF88'], icon: 'M10.8 6a4.8 4.8 0 1 1-9.6 0 4.8 4.8 0 0 1 9.6 0zM3.9 6.2l1.5 1.5 2.8-3.1', pose: 'headset' },
+  build: { label: 'Build', tone: ['#5B4BD6', '#9488FA'], icon: 'M6 1l4.4 2.4v5.2L6 11 1.6 8.6V3.4zM1.6 3.4L6 5.9l4.4-2.5M6 5.9V11', pose: 'box' },
+  design: { label: 'Design', tone: ['#C02F7C', '#EE6FAE'], icon: 'M6 1l5 5-5 5-5-5zM6 4.2L7.8 6 6 7.8 4.2 6z', pose: 'palette' },
+  review: { label: 'Review', tone: ['#0B7580', '#35B9C6'], icon: 'M.9 6c2.3-4.2 7.9-4.2 10.2 0-2.3 4.2-7.9 4.2-10.2 0zM7.5 6a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0z' },
+  docs: { label: 'Docs', tone: ['#85660A', '#D9B23C'], icon: 'M2.5 1h4.6l2.4 2.4V11h-7zM4.4 5.6h3.2M4.4 8.2h3.2' },
+  other: { label: '', tone: ['#5A6675', '#9AA8B8'], icon: 'M2 3l3 3-3 3M6.4 9.2H10' },
+} satisfies Record<string, RoleKind>
+type Role = keyof typeof ROLES
+
+// First match wins on the agent's type; in its description, the word that comes first does.
+const ROLE_WORDS: [Role, RegExp][] = [
+  ['orchestrator', /orchestrat/],
+  ['testing', /\b(test|tdd|e2e|qa\b|verif)/],
+  ['review', /\b(review|audit|inspect|secur|vuln)/],
+  ['build', /\b(build|compil|packag|bundl|deploy|releas)/],
+  ['design', /\b(design|ui\b|ux\b|mockup|style|styling)/],
+  ['docs', /\b(docs?\b|document|readme|changelog)/],
+  ['research', /\b(research|explor|search|fetch|find|investigat|look up|guide\b)/],
+  ['development', /\b(develop|engineer|refactor|implement|cod(e|ing)\b|fix|add\b|port\b|migrat)/],
+]
+export const roleOf = (a: AgentRun, hasChildren: boolean): Role => {
+  if (hasChildren) return 'orchestrator'
+  const type = a.type.toLowerCase()
+  const byType = ROLE_WORDS.find(([, re]) => re.test(type))
+  if (byType) return byType[0]
+  const text = a.description.toLowerCase()
+  const found = ROLE_WORDS.map(([role, re]) => ({ role, at: text.search(re) })).filter(f => f.at >= 0)
+  return found.sort((x, y) => x.at - y.at)[0]?.role ?? 'other'
+}
+// `agent-skills:web-helper` reads as "Web Helper".
+const typeName = (type: string): string => (type.split(':').pop() ?? type).replace(/[-_]+/g, ' ').replace(/\b\p{L}/gu, ch => ch.toUpperCase()).trim()
+export const roleName = (a: AgentRun, hasChildren: boolean): string => ROLES[roleOf(a, hasChildren)].label || typeName(a.type) || 'Agent'
 
 // --- drawings --------------------------------------------------------------
 
 const PANE_CSS = `<style>
-.t{fill:#1f1f1f}.s{fill:#6b6b68}.m{fill:#9a9a96}.k{fill:#ecebe8}.ln{stroke:#e4e4e1}.tile{fill:#f4f3f0}
-@media (prefers-color-scheme: dark){.t{fill:#ececec}.s{fill:#a8a8a4}.m{fill:#7d7d79}.k{fill:#2c2c2b}.ln{stroke:#333331}.tile{fill:#262625}}
+.t{fill:#1f1f1f}.s{fill:#6b6b68}.m{fill:#9a9a96}.k{fill:#dddcd8}.cn{stroke:#b5b4ae}.tile{fill:#f4f3f0;stroke:#e2e1dc}.card{fill:#faf9f7;stroke:#e2e1dc}
+@media (prefers-color-scheme: dark){.t{fill:#ececec}.s{fill:#a8a8a4}.m{fill:#7d7d79}.k{fill:#38383a}.cn{stroke:#6a6a6e}.tile{fill:#232326;stroke:#343438}.card{fill:#1a1a1c;stroke:#303034}}
 .live{animation:p 1.6s ease-in-out infinite}@keyframes p{50%{opacity:.3}}
 </style>`
 
-const svg = (W: number, H: number, at: number, body: string): string =>
-  `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${PANE_CSS}${crabCss(at)}${body}</svg>`
+const svg = (W: number, H: number, at: number, character: Character, body: string): string =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${character === 'chibi' ? chibi.chibiCss(at) : crabCss(at)}${PANE_CSS}${body}</svg>`
 
 // The pane's backdrop: a dotted grid as tall as the content laid over it.
 export const gridTiles = (H: number): number[] => Array.from({ length: Math.ceil(H / GRID_TILE) }, (_, i) => Math.min(GRID_TILE, H - i * GRID_TILE))
@@ -187,72 +285,297 @@ export const gridSvg = (W: number, H: number): string => `<svg xmlns="http://www
 <rect width="${W}" height="${H}" fill="url(#g)"/>
 </svg>`
 
-export const HEADER_H = 44
+export const HEADER_H = 46
+const TILE_ICON = {
+  cost: 'M10.8 6a4.8 4.8 0 1 1-9.6 0 4.8 4.8 0 0 1 9.6 0zM7.6 4.3C6.9 3.4 4.6 3.5 4.6 4.8c0 1.4 3 .9 3 2.4 0 1.3-2.4 1.4-3.2.4M6 2.7v6.6',
+  tokens: 'M6 1.2l4.8 2.4L6 6 1.2 3.6zM1.2 6L6 8.4 10.8 6M1.2 8.4L6 10.8l4.8-2.4',
+  time: 'M10.8 6a4.8 4.8 0 1 1-9.6 0 4.8 4.8 0 0 1 9.6 0zM6 3.2V6l2 1.4',
+}
+
+const icon = (path: string, x: number, y: number, size: number, cls: string): string =>
+  `<path class="${cls}" transform="translate(${x} ${y}) scale(${size / 12})" d="${path}" fill="none" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>`
+const label = (cls: string, x: number, y: number, size: number, s: string, more = ''): string =>
+  s && `<text class="${cls}" x="${x}" y="${y}" font-family="${FONT}" font-size="${size}" font-variant-numeric="tabular-nums" ${more}>${xml(s)}</text>`
+const END = 'text-anchor="end"'
 
 export const headerSvg = (W: number, at: number, t: Totals): string => {
   const gap = 6
   const tw = (W - gap * 2) / 3
-  const tile = (i: number, k: string, v: string): string =>
-    `<rect class="tile" x="${i * (tw + gap)}" y="0" width="${tw}" height="40" rx="8"/>
-<text class="s" x="${i * (tw + gap) + 9}" y="16" font-family="${FONT}" font-size="11">${k}</text>
-<text class="t" x="${i * (tw + gap) + 9}" y="33" font-family="${FONT}" font-size="15" font-weight="600" font-variant-numeric="tabular-nums">${v}</text>`
-  return svg(W, HEADER_H, at, `${tile(0, 'Cost', APPROX + fmtCost(t.cost))}${tile(1, 'Tokens', fmtTokens(t.tokens))}${tile(2, 'Time', fmtTime(t.time))}`)
+  const hasIcon = tw >= 104
+  const tile = (i: number, k: string, path: string, v: string): string => {
+    const x = i * (tw + gap)
+    const tx = x + (hasIcon ? 34 : 9)
+    return `<rect class="tile" x="${x + 0.5}" y="0.5" width="${tw - 1}" height="41" rx="8"/>${hasIcon ? icon(path, x + 10, 13, 16, 'cn') : ''}
+${label('s', tx, 16, 11, k)}${label('t', tx, 34, 15, v, 'font-weight="600"')}`
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${HEADER_H}" viewBox="0 0 ${W} ${HEADER_H}">${PANE_CSS}${tile(0, 'Cost', TILE_ICON.cost, APPROX + fmtCost(t.cost))}${tile(1, 'Tokens', TILE_ICON.tokens, fmtTokens(t.tokens))}${tile(2, 'Time', TILE_ICON.time, fmtTime(t.time))}</svg>`
 }
 
-export const agentSvg = (W: number, a: AgentRun, at: number, character: Character): string => {
-  const color = colorOf(a)
-  const ctx = ctxOf(a)
-  const textW = W - 42 - 22
-  const meta = [a.effort ? `${modelName(a.model)} ${DOT} ${a.effort}` : modelName(a.model)]
-  if (a.round > 1) meta.push(`round ${a.round}`)
-  if (a.status === 'failed') meta.push('error')
-  const doing = a.status === 'running' ? ACTIVITY[outfitFor(a, at)] : undefined
-  if (doing) meta.push(doing)
-  const progress = progressOf(a)
-  const o = outfitFor(a, at)
-  const item = ITEM_COLOR[o]
-  const age = a.outfitAt === undefined ? Infinity : at - a.outfitAt
-  const isChanging = a.status === 'running' && item !== undefined && age < CHANGE_MS
-  const shown: Outfit = isChanging ? 'changing' : o
-  const change = isChanging ? { item, age, dest: ITEM_DEST[o] } : undefined
-  const settle = a.status === 'running' && !isChanging ? age - (item === undefined ? 0 : CHANGE_MS) : undefined
-  const stats = `ctx ${ctx}% ${DOT} ${fmtTokens(a.contextTokens)}  ${APPROX}${fmtCost(a.costUsd)}  ${fmtTime(elapsed(a, at))}`
-  const steps = a.stepTotal ? `${a.stepDone ?? 0}/${a.stepTotal}${a.stepNote ? ` ${DOT} ${a.stepNote}` : ''}` : ''
-  const stepsW = Math.max(0, textW - textWidth(stats, 11) - 12)
-  const fillW = Math.round(textW * (progress ?? ctx / 100))
+type Status = { label: string; tone?: Tone; mark: 'dot' | 'check' | 'cross'; isLive?: boolean }
+const STATUS: Record<AgentRun['status'] | 'idle', Status> = {
+  running: { label: 'Running', mark: 'dot', isLive: true },
+  done: { label: 'Completed', tone: ['#22774A', '#4FBF7F'], mark: 'check' },
+  failed: { label: 'Failed', tone: ['#BE3A34', '#F0736C'], mark: 'cross' },
+  idle: { label: 'Idle', tone: ['#5F5F5B', '#A8A8A4'], mark: 'dot' },
+}
+
+// Fill, stroke and box classes of one colour, light and dark.
+const toneCss = (name: string, [light, dark]: Tone): string => {
+  const rules = (c: string): string => `.${name}-f{fill:${c}}.${name}-s{stroke:${c}}.${name}-b{fill:${c};fill-opacity:.13;stroke:${c};stroke-opacity:.5}`
+  return `${rules(light)}@media (prefers-color-scheme: dark){${rules(dark)}}`
+}
+
+const FOLD_W = 26
+type Layout = 'main' | 'card' | 'compact'
+// Below this width a card stacks its small print instead of setting it on the right.
+const NARROW = 560
+const heights = { main: 98, card: 88, compact: 64 }
+const narrowHeights = { main: 88, card: 94, compact: 94 }
+const layoutOf = (depth: number): Layout => (depth === 0 ? 'card' : 'compact')
+const heightOf = (W: number, layout: Layout): number => (W < NARROW ? narrowHeights : heights)[layout]
+export const mainHeight = (W: number): number => heightOf(W, 'main')
+export const rowHeight = (W: number, row: TreeRow): number => heightOf(W, layoutOf(row.depth))
+
+// How far each level is set in: less in a narrow pane or a deep tree, so the deepest card keeps its room.
+export const indentOf = (W: number, rows: TreeRow[]): number => {
+  const levels = 1 + Math.max(0, ...rows.map(r => r.depth))
+  return Math.max(3, Math.min(W < NARROW ? 14 : 36, Math.floor((W - 190) / levels)))
+}
+
+type Card = {
+  layout: Layout
+  x: number
+  role: Role
+  badge: string
+  status: Status
+  title: string
+  activity: string
+  /** Model facts and usage figures, small and muted. */
+  facts: string
+  stats: string
+  /** What the bar stands for, as "2/3 completed"; the bar and the percent show the same number. */
+  count: string
+  progress: number | null
+  /** What a bar with no known progress shows instead, 0 to 1. */
+  fallback: number
+  /** Leaves the corner free for the fold button, which the pane lays over the drawing. */
+  canFold: boolean
+  connectors: string
+  art: (x: number, y: number, size: number) => string
+}
+
+const cardSvg = (W: number, at: number, character: Character, c: Card): string => {
+  const isNarrow = W < NARROW
+  const isCompact = c.layout === 'compact'
+  const isOneLine = isCompact && !isNarrow
+  const H = heightOf(W, c.layout)
+  const top = isCompact ? 2 : 3
+  const cardH = H - top * 2
+  const size = isNarrow ? (c.layout === 'main' ? 40 : isCompact ? 28 : 34) : { main: 68, card: 58, compact: 42 }[c.layout]
+  const x0 = c.x + (isNarrow ? 8 : 12)
+  const tx = x0 + size + (isNarrow ? 8 : 14)
+  const right = W - (isNarrow ? 9 : 14)
+  const tone: Tone = ROLES[c.role].tone
+
+  // First line, from the right: the fold button, the status pill; then the badge in what is left.
+  const pillRight = right - (c.canFold || !isNarrow ? FOLD_W : 0)
+  const y1 = top + (isNarrow ? 7 : isCompact ? 7 : 9)
+  const badgeFull = 25 + textWidth(c.badge, 11) + 9
+  const pillFull = 20 + textWidth(c.status.label, 11) + 9
+  const pillW = tx + badgeFull + 8 + pillFull <= pillRight ? pillFull : 22
+  const pillX = pillRight - pillW
+  const badge = fitText(c.badge, 11, pillX - 8 - tx - 34)
+  const badgeW = 25 + textWidth(badge, 11) + 9
+  const mx = pillX + 11
+  const my = y1 + 9.5
   const mark =
-    a.status === 'running'
-      ? `<circle class="live" cx="${W - 8}" cy="16" r="3.5" fill="${color}"/>`
-      : a.status === 'done'
-        ? `<path d="M${W - 13} 16l3.5 3.5 6.5-7" fill="none" stroke="#3B9C5F" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`
-        : `<path d="M${W - 12} 12l8 8M${W - 4} 12l-8 8" stroke="#D0453F" stroke-width="1.8" stroke-linecap="round"/>`
+    c.status.mark === 'dot'
+      ? `<circle class="su-f${c.status.isLive ? ' live' : ''}" cx="${mx}" cy="${my}" r="3.5"/>`
+      : `<path class="su-s" d="${c.status.mark === 'check' ? `M${mx - 4} ${my}l3 3 5-6` : `M${mx - 3} ${my - 3}l6 6M${mx + 3} ${my - 3}l-6 6`}" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`
+
+  // Title, activity, bar. The right-hand facts keep their width and the text before them is cut to fit.
+  const titleSize = isCompact ? 13 : c.layout === 'main' && !isNarrow ? 16 : 14
+  const titleX = isOneLine ? tx + badgeW + 10 : tx
+  const titleY = isOneLine ? y1 + 14 : y1 + (c.layout === 'main' && !isNarrow ? 36 : 33)
+  const factsW = isNarrow || !c.facts ? 0 : textWidth(c.facts, 10.5) + 12
+  const titleRoom = isOneLine ? pillX - 10 - titleX : right - titleX - factsW
+  const lineY = isOneLine ? y1 + 31 : titleY + (c.layout === 'main' && !isNarrow ? 17 : 15)
+  const lineRight = isOneLine && c.facts ? `${c.facts} ${DOT} ${c.stats}` : isNarrow ? '' : c.stats
+  const lineLeft = isNarrow && c.facts ? `${c.facts}${c.activity ? ` ${DOT} ${c.activity}` : ''}` : c.activity
+  const lineRoom = right - tx - (lineRight ? textWidth(lineRight, 10.5) + 12 : 0)
+  const barY = isOneLine ? H - top - 11 : lineY + (isNarrow ? 9 : c.layout === 'main' ? 16 : 13)
+  const count = c.progress === null ? '' : c.count
+  const barX = tx + (count ? textWidth(count, 11) + 10 : 0)
+  const barW = right - (c.progress === null ? 0 : 38) - barX
+  const share = Math.max(0, Math.min(1, c.progress ?? c.fallback))
+  const fillW = share > 0 ? Math.max(5, barW * share) : 0
+
+  // The last line of a narrow card may start under the mascot when it needs the room.
+  const statsX = textWidth(c.stats, 10.5) > right - tx ? x0 : tx
+  const isMain = c.layout === 'main'
   return svg(
     W,
-    ROW_H,
+    H,
     at,
-    `${crabSvg(shown, 0, 22, a.status === 'running', character, change, settle)}
-<text class="t" x="42" y="18" font-family="${FONT}" font-size="13" font-weight="600">${xml(fitText(a.description || a.type, 13, textW))}</text>
-<text x="42" y="34" font-family="${FONT}" font-size="11"><tspan fill="${color}">${xml(a.type)}</tspan><tspan class="s">  ${xml(meta.join(`  ${DOT}  `))}</tspan></text>
-${steps && stepsW > 30 ? `<text class="t" x="42" y="49" font-family="${FONT}" font-size="11" font-variant-numeric="tabular-nums">${xml(fitText(steps, 11, stepsW))}</text>` : ''}
-<text class="s" x="${42 + textW}" y="49" text-anchor="end" font-family="${FONT}" font-size="11" font-variant-numeric="tabular-nums">${stats}</text>
-<rect class="k" x="42" y="55" width="${textW}" height="4" rx="2"/><rect${progress === null ? ' class="m"' : ''} x="42" y="55" width="${fillW}" height="4" rx="2"${progress === null ? '' : ` fill="${color}"`}/>
-${mark}
-<line class="ln" x1="0" y1="65.5" x2="${W}" y2="65.5"/>`,
+    character,
+    `<style>${toneCss('ro', tone)}${toneCss('su', c.status.tone ?? tone)}.g0{stop-opacity:.2}.g1{stop-opacity:.04}</style>
+${isMain ? `<defs><linearGradient id="w"><stop class="g0" offset="0" stop-color="${tone[1]}"/><stop class="g1" offset=".7" stop-color="${tone[1]}"/></linearGradient></defs>` : ''}
+${c.connectors}
+<rect class="card" x="${c.x + 0.5}" y="${top + 0.5}" width="${W - c.x - 1}" height="${cardH - 1}" rx="10"/>
+${isMain ? `<rect class="ro-s" x="${c.x + 0.5}" y="${top + 0.5}" width="${W - c.x - 1}" height="${cardH - 1}" rx="10" fill="url(#w)"/>` : ''}
+${c.art(x0, top + (cardH - size) / 2, size)}
+<rect class="ro-b" x="${tx + 0.5}" y="${y1 + 0.5}" width="${badgeW - 1}" height="18" rx="9"/>${icon(ROLES[c.role].icon, tx + 8, y1 + 3.5, 12, 'ro-s')}${label('ro-f', tx + 25, y1 + 13.5, 11, badge, 'font-weight="600"')}
+<rect class="su-b" x="${pillX + 0.5}" y="${y1 + 0.5}" width="${pillW - 1}" height="18" rx="9"/>${mark}${pillW > 22 ? label('su-f', pillX + 20, y1 + 13.5, 11, c.status.label, 'font-weight="600"') : ''}
+${titleRoom > 24 ? label('t', titleX, titleY, titleSize, fitText(c.title, titleSize, titleRoom), 'font-weight="600"') : ''}
+${factsW && !isOneLine ? label('s', right, titleY, 10.5, c.facts, END) : ''}
+${lineRoom > 24 ? label('s', tx, lineY, 11, fitText(lineLeft, 11, lineRoom)) : ''}
+${label('s', right, lineY, 10.5, lineRight, END)}
+${label('t', tx, barY + 4, 11, count)}
+<rect class="k" x="${barX}" y="${barY - 2}" width="${barW}" height="5" rx="2.5"/>${fillW ? `<rect class="${c.progress === null ? 'm' : 'ro-f'}" x="${barX}" y="${barY - 2}" width="${fillW}" height="5" rx="2.5"/>` : ''}
+${c.progress === null ? '' : label('t', right, barY + 4, 11, `${Math.round(share * 100)}%`, `${END} font-weight="600"`)}
+${isNarrow ? label('s', statsX, barY + 17, 10.5, fitText(c.stats, 10.5, right - statsX)) : ''}`,
   )
 }
 
+const linePath = (d: string): string => `<path class="cn" d="${d}" fill="none" stroke-width="1.5" stroke-linecap="round"/>`
+// The lines from the cards above: one that goes on for each level with more to come, and the elbow into this card.
+const lineAt = (level: number, step: number): number => level * step + Math.min(12, step / 2)
+const stem = (level: number, step: number, H: number): string => `M${lineAt(level, step)} ${H - 5}V${H}`
+const connectorSvg = (row: TreeRow, step: number, H: number): string => {
+  const at = (level: number): number => lineAt(level, step)
+  const on = row.lines.map((goesOn, level) => (goesOn ? `M${at(level)} 0V${H}` : '')).join('')
+  const x = at(row.depth)
+  const mid = H / 2
+  const bend = Math.min(6, step / 3)
+  const elbow = `M${x} 0V${mid - bend}Q${x} ${mid} ${x + bend} ${mid}H${(row.depth + 1) * step}${row.isLast ? '' : `M${x} ${mid - bend}V${H}`}${row.childCount > 0 && !row.isFolded ? stem(row.depth + 1, step, H) : ''}`
+  return linePath(`${on}${elbow}`)
+}
+
+// The mascot at any size: the crab's own pixels scaled up, or the chibi cat in the role's pose.
+const mascot = (character: Character, role: Role, outfit: Outfit, isMoving: boolean, x: number, y: number, size: number, more: [change?: Parameters<typeof crabSvg>[5], settle?: number] = []): string => {
+  if (character === 'chibi') {
+    const { pose } = ROLES[role] as RoleKind
+    return chibi.chibiSvg(pose ?? chibi.chibiPose(outfit), x, y, size, isMoving)
+  }
+  const scale = size / CRAB_W
+  // Hats and bubbles rise above his box, so he stands a little low in it.
+  return `<g transform="translate(${x} ${y + size - CRAB_H * scale + 2}) scale(${scale})">${crabSvg(outfit, 0, 0, isMoving, character, ...more)}</g>`
+}
+
+const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
+const capital = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1)
+
+// The number behind an agent's bar and its words. Steps it reported come first, then its own
+// subagents; one that finished is at 100%, and words that say otherwise are left out.
+const countOf = ({ run, childCount, doneCount }: TreeRow): { count: string; progress: number | null } => {
+  const [done, total] = run.stepTotal ? [run.stepDone ?? 0, run.stepTotal] : [doneCount, childCount]
+  const count = total ? `${done}/${total} completed` : ''
+  if (run.status === 'done') return { count: done >= total ? count : '', progress: 1 }
+  return { count, progress: total ? Math.min(1, done / total) : null }
+}
+
+export const agentSvg = (W: number, row: TreeRow, at: number, character: Character, step: number): string => {
+  const a = row.run
+  const role = roleOf(a, row.childCount > 0)
+  const o = outfitFor(a, at)
+  const isRunning = a.status === 'running'
+  const item = ITEM_COLOR[o]
+  const age = a.outfitAt === undefined ? Infinity : at - a.outfitAt
+  const isChanging = isRunning && item !== undefined && age < CHANGE_MS
+  const change = isChanging ? { item, age, dest: ITEM_DEST[o] } : undefined
+  const settle = isRunning && !isChanging ? age - (item === undefined ? 0 : CHANGE_MS) : undefined
+  const doing = isRunning ? a.stepNote || capital(ACTIVITY[o] ?? '') : a.status === 'failed' ? 'Error' : ''
+  const activity = [row.childCount > 0 ? `Leading ${plural(row.childCount, 'subagent')}` : '', doing, a.type]
+  const name = roleName(a, row.childCount > 0)
+  return cardSvg(W, at, character, {
+    layout: layoutOf(row.depth),
+    x: (row.depth + 1) * step,
+    role,
+    badge: W < NARROW || role === 'orchestrator' ? name : `${name} Agent`,
+    status: STATUS[a.status],
+    title: a.description || a.type,
+    activity: activity.filter(Boolean).join(` ${DOT} `),
+    facts: factsOf(a),
+    stats: statsOf(row, at),
+    ...countOf(row),
+    fallback: ctxOf(a) / 100,
+    canFold: row.childCount > 0,
+    connectors: connectorSvg(row, step, rowHeight(W, row)),
+    art: (x, y, size) => mascot(character, role, isChanging ? 'changing' : o, isRunning, x, y, size, [change, settle]),
+  })
+}
+
+// The main chat, at the head of the tree.
+export type Main = { title: string; isRunning: boolean; outfit: Outfit; childCount: number; doneCount: number; isFolded: boolean; plan: Run | null }
+
+// The title is the running plan's name, or how the prompt begins.
+export const mainOf = (list: AgentRun[], rows: TreeRow[], s: Sess, plan: Run | null, outfit: Outfit, isFolded: boolean): Main => {
+  const own = rows.filter(r => r.depth === 0)
+  // A prompt that opens with a tag comes from the app, not from the person.
+  const words = /^\s*</.test(s.prompt) ? '' : s.prompt.replace(/\s+/g, ' ').trim()
+  return {
+    title: (plan && !['todo', 'plan', 'progress'].includes(plan.title) && plan.title) || words || 'Main chat',
+    isRunning: s.busy || list.some(a => a.status === 'running'),
+    outfit: s.busy ? outfit : 'idle',
+    childCount: own.length,
+    doneCount: own.filter(r => r.run.status === 'done').length,
+    isFolded,
+    plan: plan && plan.total > 0 ? plan : null,
+  }
+}
+
+const mainText = (m: Main): { activity: string; count: string; progress: number | null } => {
+  const lead = m.childCount > 0 ? `Leading ${plural(m.childCount, 'subagent')}` : 'No subagents'
+  if (m.plan) return { activity: m.childCount > 0 ? `${lead} ${DOT} ${m.doneCount} completed` : lead, count: `${m.plan.done}/${m.plan.total} steps`, progress: Math.min(1, m.plan.done / m.plan.total) }
+  if (m.childCount === 0) return { activity: lead, count: '', progress: null }
+  return { activity: lead, count: `${m.doneCount}/${m.childCount} completed`, progress: m.doneCount / m.childCount }
+}
+
+export const mainSvg = (W: number, m: Main, at: number, character: Character, step: number): string =>
+  cardSvg(W, at, character, {
+    layout: 'main',
+    x: 0,
+    role: 'orchestrator',
+    badge: 'Orchestrator',
+    status: STATUS[m.isRunning ? 'running' : 'idle'],
+    title: m.title,
+    facts: '',
+    stats: '',
+    ...mainText(m),
+    fallback: 0,
+    canFold: m.childCount > 0,
+    connectors: m.childCount > 0 && !m.isFolded ? linePath(stem(0, step, mainHeight(W))) : '',
+    art: (x, y, size) => mascot(character, 'orchestrator', m.outfit, m.isRunning, x, y, size),
+  })
+
+const COMPACT_STEP = 40
+// The app refuses a drawing of more than 131072 characters; this leaves room for the styles.
+const COMPACT_MAX = 100_000
 export const compactSvg = (W: number, list: AgentRun[], at: number, t: Totals, character: Character): string => {
   const ordered = [...list.filter(a => a.status === 'running'), ...list.filter(a => a.status !== 'running')]
-  const fit = Math.max(1, Math.floor((W - 150) / 40))
-  const shown = ordered.slice(0, fit)
-  const more = ordered.length - shown.length
-  const body = shown.map((a, i) => crabSvg(outfitFor(a, at), i * 40, 6, a.status === 'running', character)).join('')
+  const fit = Math.max(1, Math.floor((W - 150) / COMPACT_STEP))
+  const leads = new Set(list.map(a => a.parentId))
+  const poseOf = (a: AgentRun): chibi.ChibiPose => (ROLES[roleOf(a, leads.has(a.id))] as RoleKind).pose ?? chibi.chibiPose(outfitFor(a, at))
+  const isChibi = character === 'chibi'
+  // Each cat's drawing is written once, however many agents wear it.
+  let body = isChibi ? chibi.chibiSymbols([...new Set(ordered.slice(0, fit).map(poseOf))]) : ''
+  let shown = 0
+  for (const a of ordered.slice(0, fit)) {
+    const isMoving = a.status === 'running'
+    const x = shown * COMPACT_STEP
+    const next = isChibi ? chibi.chibiUse(poseOf(a), x, 2, 36, isMoving) : crabSvg(outfitFor(a, at), x, 6, isMoving, character)
+    if (shown > 0 && body.length + next.length > COMPACT_MAX) break
+    body += next
+    shown += 1
+  }
+  const more = ordered.length - shown
   return svg(
     W,
     40,
     at,
-    `${body}${more ? `<text class="s" x="${shown.length * 40 + 4}" y="26" font-family="${FONT}" font-size="12">+${more}</text>` : ''}
-<text class="s" x="${W}" y="26" text-anchor="end" font-family="${FONT}" font-size="12" font-variant-numeric="tabular-nums">${APPROX}${fmtCost(t.cost)} ${DOT} ${fmtTokens(t.tokens)} ${DOT} ${fmtTime(t.time)}</text>`,
+    character,
+    `${body}${more ? label('s', shown * COMPACT_STEP + 4, 26, 12, `+${more}`) : ''}
+${label('s', W, 26, 12, `${APPROX}${fmtCost(t.cost)} ${DOT} ${fmtTokens(t.tokens)} ${DOT} ${fmtTime(t.time)}`, END)}`,
   )
 }
 
@@ -262,10 +585,36 @@ export const ctxBar = (pct: number, width: number): string => {
   const filled = Math.round((width * pct) / 100)
   return '█'.repeat(filled) + '░'.repeat(Math.max(0, width - filled))
 }
-export const agentLine = (a: AgentRun, at: number): { title: string; meta: string; stats: string; progress: number | null; ctx: number } => ({
-  title: a.description || a.type,
-  meta: `${a.type} ${DOT} ${a.effort ? `${modelName(a.model)} ${DOT} ${a.effort}` : modelName(a.model)}`,
-  stats: `${a.stepTotal ? `${a.stepDone ?? 0}/${a.stepTotal} ${DOT} ` : ''}ctx ${ctxOf(a)}% ${DOT} ${fmtTokens(a.contextTokens)} ${APPROX}${fmtCost(a.costUsd)} ${fmtTime(elapsed(a, at))}`,
-  progress: progressOf(a),
-  ctx: ctxOf(a),
-})
+
+export type Line = { title: string; meta: string; stats: string; pct: number; color: string; first: string; next: string }
+
+const STATUS_WORD = { running: 'running', done: 'completed', failed: 'failed' }
+
+export const agentLine = (row: TreeRow, at: number): Line => {
+  const a = row.run
+  const isLead = row.childCount > 0
+  const { count, progress } = countOf(row)
+  const above = row.lines.map(goesOn => (goesOn ? '│ ' : '  ')).join('')
+  return {
+    title: a.description || a.type,
+    meta: [roleName(a, isLead), STATUS_WORD[a.status], factsOf(a), a.type, a.status === 'running' ? a.stepNote : ''].filter(Boolean).join(` ${DOT} `),
+    stats: [count, statsOf(row, at)].filter(Boolean).join(` ${DOT} `),
+    pct: progress === null ? ctxOf(a) : progress * 100,
+    color: ROLES[roleOf(a, isLead)].tone[1],
+    first: `${above}${row.isLast ? '└ ' : '├ '}`,
+    next: `${above}${row.isLast ? '  ' : '│ '}`,
+  }
+}
+
+export const mainLine = (m: Main): Line => {
+  const { activity, count, progress } = mainText(m)
+  return {
+    title: m.title,
+    meta: `Orchestrator ${DOT} ${m.isRunning ? 'running' : 'idle'} ${DOT} ${activity}`,
+    stats: count && progress !== null ? `${count} ${DOT} ${Math.round(progress * 100)}%` : '',
+    pct: (progress ?? 0) * 100,
+    color: ROLES.orchestrator.tone[1],
+    first: '',
+    next: '',
+  }
+}

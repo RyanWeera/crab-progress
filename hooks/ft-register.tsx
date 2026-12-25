@@ -44,7 +44,7 @@ const CHAR = { plugin: 'crab-progress', key: 'char' } as const
 const FILES = { plugin: 'crab-progress', key: 'files' } as const
 // The digging scene shows while a file was touched this recently.
 const DIG_ACTIVE_MS = 8_000
-const CHAR_COLOR: Record<string, string> = { claude: '#D97757', frog: '#C66B3E', creeper: '#5DAA4E', slime: '#6CC25F', robot: '#9AA4B0', cat: '#E39A4A' }
+const CHAR_COLOR: Record<string, string> = { claude: '#D97757', frog: '#C66B3E', creeper: '#5DAA4E', slime: '#6CC25F', robot: '#9AA4B0', cat: '#E39A4A', chibi: '#4B4A5E' }
 
 // The three rows the crab works in: the touched file (or the first file shown), then two others.
 function pickDig(specs: RowSpec[], paths: string[]): [number, number, number] | undefined {

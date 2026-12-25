@@ -1,4 +1,5 @@
 import type { Character, Outfit } from '../types'
+import { chibiCss, chibiPose, chibiSvg, type ChibiLook } from './chibi'
 
 // Pixel Clawd on a 30-wide grid, matching the Mascot Studio reference sheet: body 16x13,
 // claws 4x4, eyes 2x2, four 2x4 legs. Groups: `la`/`lb` leg pairs, everything else rides
@@ -140,6 +141,8 @@ const CHARS: Record<Character, Parts> = {
     },
     arm: solid(CAT),
   },
+  // The chibi cat is a drawing of its own (chibi.ts, placed by chibiCrab): only the props come from DRAW.
+  chibi: { legs: () => {}, torso: () => {}, eyes: () => {}, arm: () => {} },
 }
 
 export const CHARACTERS = Object.keys(CHARS) as Character[]
@@ -513,6 +516,20 @@ const DRAW: Record<Outfit, (f: Fill) => void> = {
   },
 }
 
+// The props the chibi cat shares with the others; the rest are fitted to the crab's body.
+const CHIBI_PROPS = new Set(['qb', 'ice', 'gl', 'z1', 'z2', 'd1', 'd2', 'd3', 'ex', 'sl', 'dust', 'bl', 'sw', 'hf', 'st', 'sp', 'g1', 'g2', 'g3', 'puff', 'itm'])
+// He is taller than the crab: marks that float over the crab's head move clear of the ears.
+const CHIBI_LIFT: Record<string, string> = { ex: '0 -7', d1: '0 -7', d2: '0 -7', d3: '0 -7', sp: '0 -7', g3: '0 -7', qb: '3 0' }
+const CHIBI_SHUT: ReadonlySet<Outfit> = new Set<Outfit>(['sleeping', 'error', 'pant'])
+const CHIBI_HAPPY: ReadonlySet<Outfit> = new Set<Outfit>([...WIN, 'greeting', 'dance'])
+
+// The chibi cat in the crab's slot: 32 px, feet on the bar, smaller inside the ice and behind a wheel.
+const chibiCrab = (outfit: Outfit): string => {
+  const look: ChibiLook = CHIBI_SHUT.has(outfit) ? 'shut' : CHIBI_HAPPY.has(outfit) ? 'happy' : 'open'
+  const [x, y, size] = outfit === 'frozen' ? [2, 1, 27] : outfit === 'drive' || outfit === 'park' || outfit === 'dozer' ? [1, -3, 27] : [0, -5, 32]
+  return `<g class="bd"><rect x="5" y="26" width="20" height="2" rx="1" fill="rgba(0,0,0,.2)"/><g class="chibi-w"${outfit === 'sleeping' ? ' opacity=".75"' : ''}>${chibiSvg(chibiPose(outfit), x, y, size, outfit !== 'frozen', look)}</g></g>`
+}
+
 export const crabSvg = (
   outfit: Outfit,
   x: number,
@@ -540,7 +557,10 @@ export const crabSvg = (
   const FRONT = ['car', 'wh', 'hub']
   const legPairs = BEHIND.filter(k => groups.has(k)).map(grp).join('')
   const front = FRONT.filter(k => groups.has(k)).map(grp).join('')
-  const rest = [...groups.keys()].filter(k => !BEHIND.includes(k) && !FRONT.includes(k)).map(grp).join('')
+  const isChibi = character === 'chibi'
+  const rest =
+    (isChibi ? chibiCrab(outfit) : '') +
+    [...groups.keys()].filter(k => !BEHIND.includes(k) && !FRONT.includes(k) && (!isChibi || CHIBI_PROPS.has(k))).map(k => (isChibi && CHIBI_LIFT[k] ? `<g transform="translate(${CHIBI_LIFT[k]})">${grp(k)}</g>` : grp(k))).join('')
   const cls = `c-${outfit}${WIN.has(outfit) ? ` win vc-${character}` : ''}${isWalking ? ' walk' : ''}${outfit === 'stroll' || outfit.startsWith('walk') ? ' amble' : ''}`
   // The bulldozer faces left: mirror the whole sprite about its own width.
   const xf = outfit === 'dozer' ? `translate(${x + CRAB_W},${y}) scale(${-CRAB_SCALE},${CRAB_SCALE})` : `translate(${x},${y}) scale(${CRAB_SCALE})`
@@ -691,6 +711,11 @@ g{transform-box:fill-box}
 @keyframes vrobot{0%{transform:rotate(-4deg)}50%{transform:rotate(4deg)}}
 .win.vc-cat .body{transform-origin:50% 100%;animation:vcat 1s ease-in-out infinite ${d(1)}}
 @keyframes vcat{0%,100%{transform:rotate(-5deg)}50%{transform:rotate(5deg) translateY(-2px)}}
+.win.vc-chibi .body{transform-origin:50% 100%;animation:vchibi .6s ease-out infinite ${d(0.6)}}
+@keyframes vchibi{0%,100%{transform:translateY(0) scale(1.05,.94)}50%{transform:translateY(-4px) scale(.98,1.03)}}
+.body .chibi-bob{animation:none}
+.chibi-w{transform-origin:50% 100%}.walk .chibi-w{animation:waddle .5s ease-in-out infinite ${d(0.5)}}.amble.walk .chibi-w{animation-duration:.8s;animation-delay:${d(0.8)}}
+@keyframes waddle{0%,100%{transform:rotate(-4deg)}25%,75%{transform:translateY(-1px)}50%{transform:rotate(4deg)}}
 .c-frozen .body,.c-frozen .eye{animation:none}
 .c-frozen .bd{animation:shiver .14s steps(1) infinite ${d(0.14)}}
 @keyframes shiver{50%{transform:translateX(1px)}}
@@ -701,5 +726,5 @@ g{transform-box:fill-box}
 @keyframes zf{0%{opacity:0;transform:translate(0,3px)}30%{opacity:1}100%{opacity:0;transform:translate(2px,-5px)}}
 .c-done .cheer{animation:cheer .4s steps(1) infinite ${d(0.4)}}
 @keyframes cheer{50%{transform:translateY(-2px)}}
-</style>`
+</style>${chibiCss(at)}`
 }

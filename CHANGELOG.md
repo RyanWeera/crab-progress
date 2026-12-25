@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.0
+
+- New: the Agents panel is a tree. The main chat is the first card, and every subagent sits under the agent that started it, with connector lines, a role badge, a status pill and "x/y completed". A card with children shows its own cost and the total of its branch. Parents fold. Finished branches move under **Finished**.
+- New character: `/mascot chibi` (or `/chibi`), a chibi cat in a black hoodie. In the Agents panel his pose follows the agent's role. The art is vector, traced by `_tools/trace-chibi.py`.
+- A resumed agent keeps its parent, tokens, cost and start time.
+
+## 0.10.0
+
+- New: a settings cog (⚙) beside the band's arrow and size buttons opens a **Settings** panel over the window (Escape closes it). It holds the mascot picker and an **Autonomous** switch (off by default) that answers Claude's `AskUserQuestion` questions for you; permission prompts still come to you. Other mods can add rows with a `ui.render` hook on `{ component: 'Pane', plugin: '*', requestId: 'crab-settings' }`.
+
 ## 0.9.0
 
 - The band reads Token Optimizer again, and token-lens is no longer used. The grade is Token Optimizer's own: its quality hook's `quality-cache-<session>.json` (resource health and its grade). Savings, checkpoint time, cache lifetime and compactions come from `measure.py status-bar --session <id> --json`. **Full dashboard** runs `measure.py dashboard --user`. A grade from a cache older than 6 hours is still hidden.

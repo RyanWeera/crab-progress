@@ -925,6 +925,16 @@ async function toggleCard($: EngineInterface, id: string): Promise<void> {
   await attempt(() => update($, frameAtom, n => (n ?? 0) + 1), undefined)
 }
 
+// The panel is drawn by the crab's register.tsx. `full`: a docked pane can open unseen behind another tab.
+async function openSettings($: EngineInterface): Promise<void> {
+  try {
+    const opened = await $.ui.open({ id: 'crab-settings', title: 'Settings', placement: 'full', closeOnEscape: true })
+    if (!opened.isPlaced) $.ui.toast(`Settings did not open: ${opened.reason}`)
+  } catch (err) {
+    $.ui.toast(`Settings did not open: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 async function toggleDetails($: EngineInterface): Promise<void> {
   // Flip first so the row opens on the press; the bookkeeping follows.
   const next = await update($, sessionAtom, cur => (cur ? { ...cur, sheetOpen: !cur.sheetOpen } : cur))
@@ -1032,7 +1042,7 @@ type Model = {
 /** Below this, "saved this session" is noise and stays off the row. */
 const SESSION_SAVED_MIN = 1000
 
-type Handlers = { act: (id: ActionId) => void; dashboard: () => void; details: () => void; size: () => void; card: (id: string) => void }
+type Handlers = { act: (id: ActionId) => void; dashboard: () => void; details: () => void; size: () => void; settings: () => void; card: (id: string) => void }
 
 
 /** The five marks with their hover cards: one line, never wrapped, in both sizes. */
@@ -1181,6 +1191,7 @@ function controls(D: Desktop, m: Model, on: Handlers, size: BandSize) {
       <Button key="details" label={m.sheetOpen ? '▴' : '▾'} onPress={() => on.details()} />
       {/* One line instead of two: vertical space is at a premium. */}
       <Button key="size" label={size === 'slim' ? '+' : '–'} onPress={() => on.size()} />
+      <Button key="settings" label="⚙" onPress={() => on.settings()} />
     </Box>
   )
 }
@@ -1554,6 +1565,7 @@ async function optimizerBand($: EngineInterface, e: AboveEvent) {
     dashboard: () => void act($, 'dashboard'),
     details: () => void toggleDetails($),
     size: () => void toggleSize($),
+    settings: () => void openSettings($),
     card: id => void toggleCard($, id),
   }
   const D = $.ui.resolve(e)

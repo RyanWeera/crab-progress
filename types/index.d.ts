@@ -41,7 +41,7 @@ export type Outfit =
   | 'pwsh' // running a PowerShell command: a blue console
 
 // Who is drawn: the crab by default; `/mascot <name>` swaps him.
-export type Character = 'claude' | 'frog' | 'creeper' | 'slime' | 'robot' | 'cat'
+export type Character = 'claude' | 'frog' | 'creeper' | 'slime' | 'robot' | 'cat' | 'chibi'
 
 // Explicit progress, from the `progress` tool or TodoWrite.
 export type Run = { title: string; done: number; total: number }
@@ -81,6 +81,8 @@ export type AgentStatus = 'running' | 'done' | 'failed'
 export type AgentRun = {
   id: string
   agentId?: string
+  /** The agent that started it; absent when the main chat did, or on a row stored before 0.10. */
+  parentId?: string
   type: string
   description: string
   model: string
@@ -106,7 +108,12 @@ export type AgentRun = {
   stepNote?: string
 }
 
-export type Panel = { isCompact: boolean; isDoneCollapsed: boolean }
+export type Panel = {
+  isCompact: boolean
+  isDoneCollapsed: boolean
+  /** Ids of the agents whose own subagents are folded away; 'main' is the main chat. */
+  folded?: string[]
+}
 
 // --- file tree (merged from the filetree mod, MIT, data-goblin/claude-code-filetree) ---
 
@@ -291,6 +298,7 @@ declare module 'claude-code' {
       now: number
       bar: Bar
       char: Character
+      flips: number
       agents: AgentRun[]
       panel: Panel
       files: Files
