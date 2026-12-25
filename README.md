@@ -84,7 +84,7 @@ costume and animation works on every character, and your pick is remembered.
 ## Install
 
 You need [Claude Code](https://claude.com/claude-code) with plugin support (built and tested on
-**2.1.295**) and `git`. The steps are the same on every system.
+**2.1.296**) and `git`. The steps are the same on every system.
 
 ### From inside Claude Code (all systems)
 

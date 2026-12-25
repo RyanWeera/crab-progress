@@ -205,18 +205,34 @@ for (const surface of ['terminal', 'desktop'] as const) {
 test('the cog opens the settings panel, which switches the mascot and keeps rows of other mods', async ($, on) => {
   mock.store(on)
   mock.clock(on, { now: 1_000_000 })
-  const opened: unknown[] = []
+  // The engine's pane rules with `focus` refused: a new pane is shown, an open one keeps its place.
+  let panes: string[] = ['files']
+  let shown: string | undefined = 'files'
   on('ui.open', (_, e) => {
-    opened.push([e.id, e.placement])
+    if (!panes.includes(e.id)) {
+      panes.push(e.id)
+      shown = e.id
+    }
     return { value: { isPlaced: true } }
   })
+  on('ui.close', (_, e) => {
+    panes = panes.filter(id => id !== e.id)
+    if (shown === e.id) shown = panes.at(-1)
+    return { value: undefined }
+  })
+  on('ui.panes', () => ({ value: panes.map(id => ({ id, title: id, isShown: id === shown, isFocused: false, isPlaced: true })) }))
   on('ui.render', { component: 'Pane', requestId: 'crab-settings' }, ($, e) => {
     const { Text } = $.ui.resolve(e)
     return <Text>row of another mod</Text>
   })
   const band = await $.ui.mount({ plugin: 'crab-progress', surface: 'desktop', ...BAND })
   await band.press({ key: 'settings' })
-  expect(opened).toEqual([['crab-settings', 'full']])
+  expect(shown).toBe('crab-settings')
+  // the person switches to another tab: the cog brings the panel back to the front
+  shown = 'files'
+  await band.press({ key: 'settings' })
+  expect(shown).toBe('crab-settings')
+  expect(panes).toEqual(['files', 'crab-settings'])
   await band.unmount()
   const props = { title: '', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } as never
   const ui = await $.ui.mount({ plugin: 'crab-progress', surface: 'desktop', component: 'Pane', requestId: 'crab-settings', props })

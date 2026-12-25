@@ -106,7 +106,8 @@ export const outfitFor = (a: AgentRun, at: number): Outfit => {
   if (a.status === 'done') {
     if (at - (a.endedAt ?? at) < 6_000) return 'done'
     return IDLE_POSES[(hash(a.id) + Math.floor(at / 8_000)) % IDLE_POSES.length] ?? 'idle'
-  }  if (a.status === 'failed') return 'error'
+  }
+  if (a.status === 'failed') return 'error'
   if (a.outfit) return a.outfit
   return taskOutfit(a, at)
 }

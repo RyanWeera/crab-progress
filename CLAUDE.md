@@ -7,7 +7,7 @@ Plugin name is `crab-progress` because `claude-*` names are reserved.
 
 ## Commands
 - Validate: `claude plugin validate .`
-- Test: `claude plugin test .` (file: `hooks/progress.test.tsx`)
+- Test: `claude plugin test .` (files: `hooks/progress.test.tsx`, `hooks/chibi.test.ts`)
 
 ## How it works
 - The bar moves by itself: toward 95% with tool calls and time, 100% on turn end. The `progress` tool

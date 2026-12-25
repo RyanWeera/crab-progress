@@ -3,7 +3,7 @@ import type { Outfit } from '../types'
 // The chibi cat: anime style, black hoodie, white face. Six poses, traced from the reference sheet by
 // `_tools/trace-chibi.py`, which rewrites the table between the two markers. Every pose sits on a
 // 400 x 400 grid with its feet on the floor. Eyes, mouth and blush are drawn here, not traced, so
-// the face stays clear at 30 px.
+// the face stays clear at 30 px. The project owner made that sheet with ChatGPT.
 export type ChibiPose = 'boss' | 'laptop' | 'wrench' | 'headset' | 'box' | 'palette'
 export type ChibiLook = 'open' | 'happy' | 'shut'
 

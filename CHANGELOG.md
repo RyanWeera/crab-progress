@@ -5,6 +5,7 @@
 - New: the Agents panel is a tree. The main chat is the first card, and every subagent sits under the agent that started it, with connector lines, a role badge, a status pill and "x/y completed". A card with children shows its own cost and the total of its branch. Parents fold. Finished branches move under **Finished**.
 - New character: `/mascot chibi` (or `/chibi`), a chibi cat in a black hoodie. In the Agents panel his pose follows the agent's role. The art is vector, traced by `_tools/trace-chibi.py`.
 - A resumed agent keeps its parent, tokens, cost and start time.
+- Fix: the settings cog (⚙) brings the **Settings** panel to the front when it is open behind another tab.
 
 ## 0.10.0
 

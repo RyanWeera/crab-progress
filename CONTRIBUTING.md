@@ -8,7 +8,7 @@ You need the Claude Code CLI (2.1.x) and git. From the repo root:
 
 ```bash
 claude plugin validate .   # manifest and hooks check
-claude plugin test .       # runs hooks/progress.test.tsx
+claude plugin test .       # runs hooks/progress.test.tsx and hooks/chibi.test.ts
 ```
 
 Run it live from a checkout without installing:

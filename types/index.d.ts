@@ -81,7 +81,7 @@ export type AgentStatus = 'running' | 'done' | 'failed'
 export type AgentRun = {
   id: string
   agentId?: string
-  /** The agent that started it; absent when the main chat did, or on a row stored before 0.10. */
+  /** The agent that started it; absent when the main chat did, or on a row stored before 0.11.0. */
   parentId?: string
   type: string
   description: string

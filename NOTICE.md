@@ -64,3 +64,5 @@ Pose proportions and several costumes follow the Mascot Studio sheet
 (https://github.com/Harriszed/mascot-studio). It carries no license file in what was reviewed, so
 nothing from it is copied: the sprites in `hooks/crab.ts` were redrawn from scratch as rectangles.
 If its author prefers, tell us and the affected poses will be changed.
+
+The chibi cat (`hooks/chibi.ts`) comes from a different sheet, which the project owner made with ChatGPT.

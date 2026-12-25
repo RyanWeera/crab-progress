@@ -925,10 +925,14 @@ async function toggleCard($: EngineInterface, id: string): Promise<void> {
   await attempt(() => update($, frameAtom, n => (n ?? 0) + 1), undefined)
 }
 
-// The panel is drawn by the crab's register.tsx. `full`: a docked pane can open unseen behind another tab.
+// The panel is drawn by the crab's register.tsx. A new pane opens in front, but opening one that is already
+// open leaves it behind the shown tab, and `focus` (which would raise it) is refused while the band or a draft
+// has the keys. So a hidden panel is closed first.
 async function openSettings($: EngineInterface): Promise<void> {
   try {
-    const opened = await $.ui.open({ id: 'crab-settings', title: 'Settings', placement: 'full', closeOnEscape: true })
+    const isBehind = (await $.ui.panes()).some(p => p.id === 'crab-settings' && !p.isShown)
+    if (isBehind) await $.ui.close({ id: 'crab-settings' })
+    const opened = await $.ui.open({ id: 'crab-settings', title: 'Settings', focus: true, closeOnEscape: true })
     if (!opened.isPlaced) $.ui.toast(`Settings did not open: ${opened.reason}`)
   } catch (err) {
     $.ui.toast(`Settings did not open: ${err instanceof Error ? err.message : String(err)}`)

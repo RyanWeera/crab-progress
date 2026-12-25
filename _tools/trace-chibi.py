@@ -1,5 +1,7 @@
 """Trace the six chibi cats out of the reference sheet into vector paths.
 
+The project owner made that sheet with ChatGPT.
+
 uv run --no-project --with pillow --with opencv-python-headless --with vtracer \
     python _tools/trace-chibi.py <sheet image> <out dir> [hooks/chibi.ts]
 

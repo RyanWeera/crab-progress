@@ -13,3 +13,6 @@ Thumbs.db
 *.pem
 *.key
 *.p12
+
+# Python bytecode from _tools/.
+__pycache__/
