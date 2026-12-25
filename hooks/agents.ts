@@ -2,6 +2,7 @@ import type { AgentRun, Character, Outfit, Run, Sess } from '../types'
 import * as chibi from './chibi'
 import { CRAB_H, CRAB_W, ITEM_COLOR, ITEM_DEST, crabCss, crabSvg } from './crab'
 import { CHANGE_MS, pickOutfit } from './classify'
+import { type Vendor, vendorCss, vendorOf, vendorSvg } from './vendors'
 
 // Subagent panel drawing, ported from savvy-progress (MIT, JohnnyVizz/claude-kit) into this
 // mod. Pure functions only: the hooks that feed it live in register.tsx.
@@ -66,6 +67,9 @@ export const modelName = (id: string): string => {
   if (!family) return id.replace(/^claude-/, '').replace(/\[.*\]$/, '') || '—'
   return `${family.charAt(0).toUpperCase()}${family.slice(1).toLowerCase()} ${major}${minor ? '.' + minor : ''}`
 }
+
+// Another vendor's model keeps the name it was given.
+export const modelOf = (a: AgentRun): string => (a.vendor ? a.model : modelName(a.model))
 
 // What a running agent looks like follows the task: its brief and the tools it is using.
 export const taskOutfit = (a: AgentRun, at: number): Outfit =>
@@ -218,8 +222,19 @@ export const treeRows = (list: AgentRun[], folded: readonly string[] = []): Tree
 const ctxOf = (a: AgentRun): number => (a.contextMax ? Math.min(100, Math.round((a.contextTokens / a.contextMax) * 100)) : 0)
 
 // The small print of a row: what it runs on, and what it has used.
-const factsOf = (a: AgentRun): string => [modelName(a.model), a.effort, a.round > 1 ? `round ${a.round}` : ''].filter(Boolean).join(` ${DOT} `)
+const factsOf = (a: AgentRun): string => [modelOf(a), a.effort, a.round > 1 ? `round ${a.round}` : ''].filter(Boolean).join(` ${DOT} `)
+// Another vendor's run reports no context, and its price only when it is known.
+const vendorStats = (a: AgentRun, at: number): string =>
+  [
+    a.steps ? plural(a.steps, 'step') : '',
+    `${fmtTokens(a.tokens)} tokens`,
+    a.isUnpriced ? '' : a.costUsd > 0 && a.costUsd < 0.01 ? '<$0.01' : `${APPROX}${fmtCost(a.costUsd)}`,
+    fmtTime(elapsed(a, at)),
+  ]
+    .filter(Boolean)
+    .join(` ${DOT} `)
 const statsOf = ({ run: a, childCount, treeCost }: TreeRow, at: number): string =>
+  a.vendor ? vendorStats(a, at) :
   `ctx ${ctxOf(a)}% ${DOT} ${fmtTokens(a.contextTokens)} ${DOT} ${APPROX}${fmtCost(a.costUsd)}${childCount > 0 ? ` (${APPROX}${fmtCost(treeCost)} total)` : ''} ${DOT} ${fmtTime(elapsed(a, at))}`
 
 export const summaryOf = (t: Totals): string => `${APPROX}${fmtCost(t.cost)}, ${fmtTokens(t.tokens)} tokens, ${fmtTime(t.time)}`
@@ -265,7 +280,7 @@ export const roleOf = (a: AgentRun, hasChildren: boolean): Role => {
 }
 // `agent-skills:web-helper` reads as "Web Helper".
 const typeName = (type: string): string => (type.split(':').pop() ?? type).replace(/[-_]+/g, ' ').replace(/\b\p{L}/gu, ch => ch.toUpperCase()).trim()
-export const roleName = (a: AgentRun, hasChildren: boolean): string => ROLES[roleOf(a, hasChildren)].label || typeName(a.type) || 'Agent'
+export const roleName = (a: AgentRun, hasChildren: boolean): string => (a.vendor ? vendorOf(a.vendor).label : ROLES[roleOf(a, hasChildren)].label || typeName(a.type) || 'Agent')
 
 // --- drawings --------------------------------------------------------------
 
@@ -275,8 +290,9 @@ const PANE_CSS = `<style>
 .live{animation:p 1.6s ease-in-out infinite}@keyframes p{50%{opacity:.3}}
 </style>`
 
-const svg = (W: number, H: number, at: number, character: Character, body: string): string =>
-  `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${character === 'chibi' ? chibi.chibiCss(at) : crabCss(at)}${PANE_CSS}${body}</svg>`
+const mascotCss = (at: number, character: Character): string => (character === 'chibi' ? chibi.chibiCss(at) : crabCss(at))
+const svg = (W: number, H: number, css: string, body: string): string =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${css}${PANE_CSS}${body}</svg>`
 
 // The pane's backdrop: a dotted grid as tall as the content laid over it.
 export const gridTiles = (H: number): number[] => Array.from({ length: Math.ceil(H / GRID_TILE) }, (_, i) => Math.min(GRID_TILE, H - i * GRID_TILE))
@@ -327,6 +343,8 @@ const toneCss = (name: string, [light, dark]: Tone): string => {
 }
 
 const FOLD_W = 26
+// An arrow leaving a box: the work went to another company's model.
+const EXTERNAL_ICON = 'M5 2.2H1.8v8h8V7M7 1.5h3.5V5M10.3 1.7L5.4 6.6'
 type Layout = 'main' | 'card' | 'compact'
 // Below this width a card stacks its small print instead of setting it on the right.
 const NARROW = 560
@@ -347,6 +365,8 @@ type Card = {
   layout: Layout
   x: number
   role: Role
+  /** Another company's model: its colour, its mark and a dashed border. */
+  vendor?: Vendor
   badge: string
   status: Status
   title: string
@@ -376,7 +396,7 @@ const cardSvg = (W: number, at: number, character: Character, c: Card): string =
   const x0 = c.x + (isNarrow ? 8 : 12)
   const tx = x0 + size + (isNarrow ? 8 : 14)
   const right = W - (isNarrow ? 9 : 14)
-  const tone: Tone = ROLES[c.role].tone
+  const { tone, icon: badgeIcon } = c.vendor ? { tone: c.vendor.tone, icon: EXTERNAL_ICON } : (ROLES[c.role] as RoleKind)
 
   // First line, from the right: the fold button, the status pill; then the badge in what is left.
   const pillRight = right - (c.canFold || !isNarrow ? FOLD_W : 0)
@@ -398,11 +418,13 @@ const cardSvg = (W: number, at: number, character: Character, c: Card): string =
   const titleSize = isCompact ? 13 : c.layout === 'main' && !isNarrow ? 16 : 14
   const titleX = isOneLine ? tx + badgeW + 10 : tx
   const titleY = isOneLine ? y1 + 14 : y1 + (c.layout === 'main' && !isNarrow ? 36 : 33)
-  const factsW = isNarrow || !c.facts ? 0 : textWidth(c.facts, 10.5) + 12
+  // Another vendor's model name can be long: it never pushes the figures or the title out.
+  const facts = isNarrow ? c.facts : fitText(c.facts, 10.5, isOneLine ? right - tx - textWidth(c.stats, 10.5) - 40 : (right - tx) * 0.6)
+  const factsW = isNarrow || !facts ? 0 : textWidth(facts, 10.5) + 12
   const titleRoom = isOneLine ? pillX - 10 - titleX : right - titleX - factsW
   const lineY = isOneLine ? y1 + 31 : titleY + (c.layout === 'main' && !isNarrow ? 17 : 15)
-  const lineRight = isOneLine && c.facts ? `${c.facts} ${DOT} ${c.stats}` : isNarrow ? '' : c.stats
-  const lineLeft = isNarrow && c.facts ? `${c.facts}${c.activity ? ` ${DOT} ${c.activity}` : ''}` : c.activity
+  const lineRight = isOneLine && facts ? `${facts} ${DOT} ${c.stats}` : isNarrow ? '' : c.stats
+  const lineLeft = isNarrow && facts ? `${facts}${c.activity ? ` ${DOT} ${c.activity}` : ''}` : c.activity
   const lineRoom = right - tx - (lineRight ? textWidth(lineRight, 10.5) + 12 : 0)
   const barY = isOneLine ? H - top - 11 : lineY + (isNarrow ? 9 : c.layout === 'main' ? 16 : 13)
   const count = c.progress === null ? '' : c.count
@@ -417,18 +439,18 @@ const cardSvg = (W: number, at: number, character: Character, c: Card): string =
   return svg(
     W,
     H,
-    at,
-    character,
+    c.vendor ? vendorCss(at) : mascotCss(at, character),
     `<style>${toneCss('ro', tone)}${toneCss('su', c.status.tone ?? tone)}.g0{stop-opacity:.2}.g1{stop-opacity:.04}</style>
 ${isMain ? `<defs><linearGradient id="w"><stop class="g0" offset="0" stop-color="${tone[1]}"/><stop class="g1" offset=".7" stop-color="${tone[1]}"/></linearGradient></defs>` : ''}
 ${c.connectors}
-<rect class="card" x="${c.x + 0.5}" y="${top + 0.5}" width="${W - c.x - 1}" height="${cardH - 1}" rx="10"/>
+<rect class="card" x="${c.x + 0.5}" y="${top + 0.5}" width="${W - c.x - 1}" height="${cardH - 1}" rx="10"${c.vendor ? ' style="stroke:none"' : ''}/>
+${c.vendor ? `<rect class="ro-s" x="${c.x + 1}" y="${top + 1}" width="${W - c.x - 2}" height="${cardH - 2}" rx="10" fill="${tone[1]}" fill-opacity=".05" stroke-width="1.5" stroke-dasharray="6 4"/>` : ''}
 ${isMain ? `<rect class="ro-s" x="${c.x + 0.5}" y="${top + 0.5}" width="${W - c.x - 1}" height="${cardH - 1}" rx="10" fill="url(#w)"/>` : ''}
 ${c.art(x0, top + (cardH - size) / 2, size)}
-<rect class="ro-b" x="${tx + 0.5}" y="${y1 + 0.5}" width="${badgeW - 1}" height="18" rx="9"/>${icon(ROLES[c.role].icon, tx + 8, y1 + 3.5, 12, 'ro-s')}${label('ro-f', tx + 25, y1 + 13.5, 11, badge, 'font-weight="600"')}
+<rect class="ro-b" x="${tx + 0.5}" y="${y1 + 0.5}" width="${badgeW - 1}" height="18" rx="9"/>${icon(badgeIcon, tx + 8, y1 + 3.5, 12, 'ro-s')}${label('ro-f', tx + 25, y1 + 13.5, 11, badge, 'font-weight="600"')}
 <rect class="su-b" x="${pillX + 0.5}" y="${y1 + 0.5}" width="${pillW - 1}" height="18" rx="9"/>${mark}${pillW > 22 ? label('su-f', pillX + 20, y1 + 13.5, 11, c.status.label, 'font-weight="600"') : ''}
 ${titleRoom > 24 ? label('t', titleX, titleY, titleSize, fitText(c.title, titleSize, titleRoom), 'font-weight="600"') : ''}
-${factsW && !isOneLine ? label('s', right, titleY, 10.5, c.facts, END) : ''}
+${factsW && !isOneLine ? label('s', right, titleY, 10.5, facts, END) : ''}
 ${lineRoom > 24 ? label('s', tx, lineY, 11, fitText(lineLeft, 11, lineRoom)) : ''}
 ${label('s', right, lineY, 10.5, lineRight, END)}
 ${label('t', tx, barY + 4, 11, count)}
@@ -478,6 +500,7 @@ const countOf = ({ run, childCount, doneCount }: TreeRow): { count: string; prog
 export const agentSvg = (W: number, row: TreeRow, at: number, character: Character, step: number): string => {
   const a = row.run
   const role = roleOf(a, row.childCount > 0)
+  const vendor = a.vendor ? vendorOf(a.vendor) : undefined
   const o = outfitFor(a, at)
   const isRunning = a.status === 'running'
   const item = ITEM_COLOR[o]
@@ -485,14 +508,15 @@ export const agentSvg = (W: number, row: TreeRow, at: number, character: Charact
   const isChanging = isRunning && item !== undefined && age < CHANGE_MS
   const change = isChanging ? { item, age, dest: ITEM_DEST[o] } : undefined
   const settle = isRunning && !isChanging ? age - (item === undefined ? 0 : CHANGE_MS) : undefined
-  const doing = isRunning ? a.stepNote || capital(ACTIVITY[o] ?? '') : a.status === 'failed' ? 'Error' : ''
+  const doing = vendor ? [a.status === 'failed' ? 'Error' : '', a.stepNote || (isRunning ? 'Working' : '')].filter(Boolean).join(': ') : isRunning ? a.stepNote || capital(ACTIVITY[o] ?? '') : a.status === 'failed' ? 'Error' : ''
   const activity = [row.childCount > 0 ? `Leading ${plural(row.childCount, 'subagent')}` : '', doing, a.type]
   const name = roleName(a, row.childCount > 0)
   return cardSvg(W, at, character, {
     layout: layoutOf(row.depth),
     x: (row.depth + 1) * step,
     role,
-    badge: W < NARROW || role === 'orchestrator' ? name : `${name} Agent`,
+    vendor,
+    badge: vendor || W < NARROW || role === 'orchestrator' ? name : `${name} Agent`,
     status: STATUS[a.status],
     title: a.description || a.type,
     activity: activity.filter(Boolean).join(` ${DOT} `),
@@ -502,7 +526,7 @@ export const agentSvg = (W: number, row: TreeRow, at: number, character: Charact
     fallback: ctxOf(a) / 100,
     canFold: row.childCount > 0,
     connectors: connectorSvg(row, step, rowHeight(W, row)),
-    art: (x, y, size) => mascot(character, role, isChanging ? 'changing' : o, isRunning, x, y, size, [change, settle]),
+    art: (x, y, size) => vendor ? vendorSvg(vendor, a.status, x, y, size) : mascot(character, role, isChanging ? 'changing' : o, isRunning, x, y, size, [change, settle]),
   })
 }
 
@@ -550,6 +574,9 @@ export const mainSvg = (W: number, m: Main, at: number, character: Character, st
   })
 
 const COMPACT_STEP = 40
+// In the row of mascots a vendor's creature stands on a dashed line of its colour.
+const vendorChip = (v: Vendor, status: AgentRun['status'], x: number): string =>
+  `${vendorSvg(v, status, x, 3, 30)}<path d="M${x + 2} 37H${x + 30}" stroke="${v.tone[1]}" stroke-width="2" stroke-dasharray="4 3"/>`
 // The app refuses a drawing of more than 131072 characters; this leaves room for the styles.
 const COMPACT_MAX = 100_000
 export const compactSvg = (W: number, list: AgentRun[], at: number, t: Totals, character: Character): string => {
@@ -559,12 +586,12 @@ export const compactSvg = (W: number, list: AgentRun[], at: number, t: Totals, c
   const poseOf = (a: AgentRun): chibi.ChibiPose => (ROLES[roleOf(a, leads.has(a.id))] as RoleKind).pose ?? chibi.chibiPose(outfitFor(a, at))
   const isChibi = character === 'chibi'
   // Each cat's drawing is written once, however many agents wear it.
-  let body = isChibi ? chibi.chibiSymbols([...new Set(ordered.slice(0, fit).map(poseOf))]) : ''
+  let body = isChibi ? chibi.chibiSymbols([...new Set(ordered.slice(0, fit).filter(a => !a.vendor).map(poseOf))]) : ''
   let shown = 0
   for (const a of ordered.slice(0, fit)) {
     const isMoving = a.status === 'running'
     const x = shown * COMPACT_STEP
-    const next = isChibi ? chibi.chibiUse(poseOf(a), x, 2, 36, isMoving) : crabSvg(outfitFor(a, at), x, 6, isMoving, character)
+    const next = a.vendor ? vendorChip(vendorOf(a.vendor), a.status, x) : isChibi ? chibi.chibiUse(poseOf(a), x, 2, 36, isMoving) : crabSvg(outfitFor(a, at), x, 6, isMoving, character)
     if (shown > 0 && body.length + next.length > COMPACT_MAX) break
     body += next
     shown += 1
@@ -573,8 +600,7 @@ export const compactSvg = (W: number, list: AgentRun[], at: number, t: Totals, c
   return svg(
     W,
     40,
-    at,
-    character,
+    `${mascotCss(at, character)}${ordered.some(a => a.vendor) ? vendorCss(at) : ''}`,
     `${body}${more ? label('s', shown * COMPACT_STEP + 4, 26, 12, `+${more}`) : ''}
 ${label('s', W, 26, 12, `${APPROX}${fmtCost(t.cost)} ${DOT} ${fmtTokens(t.tokens)} ${DOT} ${fmtTime(t.time)}`, END)}`,
   )
@@ -587,7 +613,8 @@ export const ctxBar = (pct: number, width: number): string => {
   return '█'.repeat(filled) + '░'.repeat(Math.max(0, width - filled))
 }
 
-export type Line = { title: string; meta: string; stats: string; pct: number; color: string; first: string; next: string }
+/** `mark` stands before the title of another vendor's run. */
+export type Line = { mark?: string; title: string; meta: string; stats: string; pct: number; color: string; first: string; next: string }
 
 const STATUS_WORD = { running: 'running', done: 'completed', failed: 'failed' }
 
@@ -597,11 +624,12 @@ export const agentLine = (row: TreeRow, at: number): Line => {
   const { count, progress } = countOf(row)
   const above = row.lines.map(goesOn => (goesOn ? '│ ' : '  ')).join('')
   return {
+    mark: a.vendor && '◆ ',
     title: a.description || a.type,
-    meta: [roleName(a, isLead), STATUS_WORD[a.status], factsOf(a), a.type, a.status === 'running' ? a.stepNote : ''].filter(Boolean).join(` ${DOT} `),
+    meta: [roleName(a, isLead), STATUS_WORD[a.status], factsOf(a), a.type, a.vendor || a.status === 'running' ? a.stepNote : ''].filter(Boolean).join(` ${DOT} `),
     stats: [count, statsOf(row, at)].filter(Boolean).join(` ${DOT} `),
     pct: progress === null ? ctxOf(a) : progress * 100,
-    color: ROLES[roleOf(a, isLead)].tone[1],
+    color: (a.vendor ? vendorOf(a.vendor) : ROLES[roleOf(a, isLead)]).tone[1],
     first: `${above}${row.isLast ? '└ ' : '├ '}`,
     next: `${above}${row.isLast ? '  ' : '│ '}`,
   }

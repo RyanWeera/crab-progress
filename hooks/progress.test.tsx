@@ -3,7 +3,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import { CHARACTERS, ITEM_COLOR, crabCss, crabSvg } from './crab'
 import { digSvg } from './dig'
 import { IDLE_LOOP_MS, IDLE_SCRIPT, MOVING, autoRatio, isCacheCold, isIcedNow, pickOutfit, roamAt, winPose } from './classify'
-import { agentSvg, compactSvg, mainOf, mainSvg, outfitFor, roleName, totals, treeRows } from './agents'
+import { agentLine, agentSvg, compactSvg, mainOf, mainSvg, outfitFor, roleName, totals, treeRows } from './agents'
+import { claimCall, mergeRuns, parseRun, rowOf, startsRun, vendorOf, vendorSvg } from './vendors'
 import { NO_PYTHON_REASON, checkpointPathFrom, dashboardFailed, freshHandoff, handoffFromMessages, isStubCheckpoint, prepareHandoff, type HandoffPort, type Msg } from './to/src/actions.ts'
 import { NOT_FOUND, findTokenOptimizerRoot, gather, resetLauncher, type DataIo } from './to/hooks/data.ts'
 import type { AgentRun, Sess } from '../types'
@@ -719,3 +720,165 @@ test("Start fresh uses Token Optimizer's checkpoint and lean resume, and falls b
   expect(await freshHandoff(null, async () => null, input)).toEqual({ ok: false, reason: 'the conversation could not be read' })
   expect(await freshHandoff(ok({ capture: 'x' }).port, async () => null, input)).toEqual({ ok: false, reason: 'the checkpoint could not be saved' })
 })
+
+// --- external agents (ai-workers) ---
+
+const T0 = 9_000_000
+const runFile = (p: Record<string, unknown> = {}): string =>
+  JSON.stringify({
+    id: 'r1', session: 'sess-1', provider: 'deepseek', model: 'deepseek-reasoner-v4', task: 'Review the parser', mode: 'ask', status: 'running',
+    startedAt: T0, updatedAt: T0, endedAt: null, tokensIn: 40_000, tokensOut: 2_000, costUsd: 0.12, steps: 7, note: 'reading parse.ts', pid: 1, exit: null, ...p,
+  })
+const parsed = (p: Record<string, unknown> = {}, at = T0): AgentRun => rowOf(parseRun('r1', runFile(p), at)!, at)
+const card = (a: AgentRun, width = 760, at = T0, character: (typeof CHARACTERS)[number] = 'claude'): string => agentSvg(width, treeRows([a])[0]!, at, character, 20)
+
+test('each vendor has its own creature, colour, dashed border and badge at every size, whatever the mascot', () => {
+  const looks = new Set<string>()
+  for (const [provider, creature, label] of [['codex', 'codex', 'Codex'], ['deepseek', 'deepseek', 'DeepSeek'], ['antigravity', 'antigravity', 'Antigravity'], ['local', 'local', 'Local'], ['mistral', 'other', 'Mistral'], ['constructor', 'other', 'Constructor']]) {
+    const lead = agent({ id: 'lead' })
+    for (const width of [300, 760]) {
+      for (const [status, cls] of [['running', 'v-run'], ['done', 'v-done'], ['failed', 'v-fail']]) {
+        const a = parsed({ provider, status })
+        const drawn = card(a, width)
+        expect(drawn).toContain(`class="v-${creature} ${cls}"`)
+        expect(drawn).toContain('stroke-dasharray')
+        expect(drawn).toContain(`>${label}<`)
+        expect(drawn).toContain('deepseek-reasoner-v4')
+        expect(card(a, width, T0, 'chibi')).toBe(drawn)
+        const nested = treeRows([lead, { ...a, parentId: 'lead' }])[1]!
+        expect(agentSvg(width, nested, T0, 'claude', 20)).toContain(`class="v-${creature} ${cls}"`)
+        for (const c of ['claude', 'chibi'] as const) expect(compactSvg(width, [lead, a], T0, totals([lead, a], T0), c)).toContain(`class="v-${creature} ${cls}"`)
+      }
+    }
+    looks.add(vendorSvg(vendorOf(provider!), 'running', 0, 0, 30))
+  }
+  expect(looks.size).toBe(5)
+  // Claude's own agents keep their look.
+  expect(card(agent({}))).not.toMatch(/stroke-dasharray|class="v-/)
+  expect(agentLine(treeRows([agent({})])[0]!, T0).mark).toBe(undefined)
+})
+
+test('a malformed run file is ignored, and what a valid one says is bounded and escaped', () => {
+  const bad = ['', '{"id":', 'null', '[]', '7', runFile({ provider: 5 }), runFile({ provider: ' ' }), runFile({ status: 'paused' }), runFile({ startedAt: '1' }), runFile({ updatedAt: null })]
+  for (const json of bad) expect(parseRun('r1', json, T0)).toBe(null)
+  const wild = parsed({ task: `<script>&"\u001b[31m\u202e${'x'.repeat(5_000)}`, model: '<b>'.repeat(200), note: '</text><image href="http://x"/>', provider: '<i>"&', mode: '<u>', tokensIn: -5, tokensOut: 'many', steps: 1e300, startedAt: T0 + 1e9 })
+  expect(wild.description.length).toBe(300)
+  expect(wild.model.length).toBe(60)
+  expect(wild).toMatchObject({ tokens: 0, steps: 1e6, startedAt: T0 })
+  for (const width of [240, 300, 560, 900]) {
+    const drawn = card(wild, width) + agentSvg(width, treeRows([agent({ id: 'lead' }), { ...wild, parentId: 'lead' }])[1]!, T0, 'claude', 20)
+    expect(drawn).not.toMatch(/<(script|b|i|u|image)\b/)
+    expect(drawn).not.toMatch(/[\u001b\u202e]/)
+  }
+  expect(card(wild, 760)).toContain('&lt;script&gt;')
+})
+
+test('no price without a cost: not on the card, not in the text rows, not in the total', () => {
+  const free = parsed({ provider: 'local', model: 'claude-opus-5-5-distill:7b', costUsd: null })
+  expect(card(free)).toContain('claude-opus-5-5-distill:7b')
+  expect(card(free)).not.toContain('$')
+  expect(agentLine(treeRows([free])[0]!, T0).stats).toBe('7 steps \u00b7 42k tokens \u00b7 0:00')
+  expect(card(parsed({}))).toContain('$0.12')
+  expect(card(parsed({ costUsd: 0.002 }))).toContain('&lt;$0.01')
+  const list = [agent({ costUsd: 1, tokens: 8_000, startedAt: T0 - 5_000, status: 'done', endedAt: T0 - 4_000 }), free, { ...parsed({}), id: 'ext:r2' }]
+  expect(totals(list, T0)).toEqual({ cost: 1.12, tokens: 92_000, time: 5_000 })
+})
+
+test('a run goes under the call that started it, also when one command starts several runs', () => {
+  const calls = [{ agentId: 'a', at: 10_000 }, { agentId: undefined, at: 10_100 }, { agentId: 'b', at: 20_000 }]
+  const owner = (startedAt: number) => claimCall(calls, startedAt)
+  expect(owner(9_000)).toBe(undefined)
+  // Two calls at almost the same time get one run each.
+  expect(owner(10_200)?.at).toBe(10_100)
+  expect(owner(10_300)?.agentId).toBe('a')
+  // The command of b starts two runs, the second one much later.
+  expect(owner(20_100)?.agentId).toBe('b')
+  expect(owner(40_000)?.agentId).toBe('b')
+  for (const c of ['ai-workers.exe ask codex/m --task "x"', 'W="C:/x/ai-workers.exe"; $W code codex/m --dir .', '"C:/a b/ai-workers.exe" ask "deepseek/m"']) expect(startsRun(c)).toBe(true)
+  for (const c of ['ai-workers list', 'ai-workers room', 'cd Projects/ai-workers && cargo test', 'grep code src/x.ts', 'ls']) expect(startsRun(c)).toBe(false)
+})
+
+test('over the row limit, finished rows go before running ones', () => {
+  const runs = [1, 2, 3].map(i => ({ run: parseRun(`r${i}`, runFile({ status: 'done', endedAt: T0 }), T0)! }))
+  const list = mergeRuns([agent({ id: 'busy' }), agent({ id: 'old', status: 'done' })], runs, T0, 3)
+  expect(list.map(a => a.id)).toEqual(['busy', 'ext:r2', 'ext:r3'])
+})
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`${surface}: run files become rows under the agent that started them, and a dead one shows as failed`, async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    mock.store(on)
+    mock.env(on, { LOCALAPPDATA: 'C:/Data' })
+    const dir = 'C:/Data/ai-workers/runs/sess-1'
+    const files: Record<string, string> = {}
+    const reads: string[] = []
+    on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
+    on('command.register', () => ({ value: undefined }) as never)
+    on('tool.register', () => ({ value: undefined }) as never)
+    on('session.id', () => ({ value: 'sess-1' }))
+    on('session.cwd', () => ({ value: '/p' }) as never)
+    on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+    on('process.run', () => ({ value: { stdout: '', stderr: '', exitCode: 1 } }) as never)
+    on('fs.list', (_, e) => {
+      if (e.path.replace(/\\/g, '/') !== dir) return { value: [] }
+      const names = Object.keys(files)
+      if (names.length === 0) throw new Error('ENOENT')
+      return { value: names.map(name => ({ name, kind: 'file', size: files[name]!.length, mtimeMs: files[name]!.length, isLink: false })) } as never
+    })
+    on('fs.read', (_, e) => {
+      const name = e.path.slice(dir.length + 1)
+      reads.push(name)
+      if (!files[name]) throw new Error('ENOENT')
+      return { value: files[name] } as never
+    })
+    on('tool.call', () => ({ result: 'ok' }) as never)
+    on('agent.spawn', (_, e) => ({ model: 'claude-opus-5-5', agentId: e.description }) as never)
+
+    await $.session.start({ cwd: '/p', surface, isInteractive: true } as never)
+    await $.agent.spawn({ prompt: 'go', description: 'lead', subagentType: 'task-orchestrator' } as never)
+    await $.tool.call({ tool: 'PowerShell', command: 'ai-workers ask deepseek/m', agentId: 'lead' } as never)
+    await clock.advance(1_000)
+    files['r1.json'] = runFile({ startedAt: T0 + 500, updatedAt: T0 + 900 })
+    files['r2.json'] = runFile({ provider: 'codex', task: 'Write the tests', status: 'done', startedAt: T0 + 800, updatedAt: T0 + 900, endedAt: T0 + 900, costUsd: null })
+    files['r3.json'] = '{"provider": "codex", "task": "half wri'
+    await clock.advance(2_000)
+
+    const props = { title: '', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } as never
+    const ui = await $.ui.mount({ plugin: 'crab-progress', surface, component: 'Pane', requestId: 'crab-agents', props })
+    const seen = async (): Promise<string[]> =>
+      surface === 'desktop' ? (await ui.findAll({ type: 'Svg' })).map(n => `${n.props.alt} ${n.props.source}`) : (await ui.findAll({ type: 'Text' })).map(n => String(n.text))
+    const all = async (): Promise<string> => (await seen()).join('\n')
+    expect(await all()).toContain('Review the parser')
+    expect(await all()).toContain('Write the tests')
+    expect(await all()).not.toContain('half wri')
+    if (surface === 'desktop') {
+      const drawn = await seen()
+      const whale = drawn.find(s => s.startsWith('Review the parser'))!
+      expect(whale).toContain('v-deepseek v-run')
+      expect(whale).toContain('reading parse.ts')
+      expect(whale.startsWith('Review the parser: DeepSeek, deepseek-reasoner-v4, running')).toBe(true)
+      expect(drawn.find(s => s.startsWith('lead'))).toContain('Leading 2 subagents')
+    } else {
+      expect(await all()).toContain('  \u251c \n\u25c6 \nReview the parser')
+      expect(await all()).toContain('  \u2514 \n\u25c6 \nWrite the tests')
+      expect(await all()).toMatch(/DeepSeek \u00b7 running \u00b7 deepseek-reasoner-v4/)
+    }
+    // Finished and unchanged files are read once.
+    await clock.advance(3_000)
+    expect(reads.filter(n => n === 'r2.json').length).toBe(1)
+    expect(reads.filter(n => n === 'r1.json').length).toBe(1)
+
+    // No heartbeat for 30 s: failed. A heartbeat brings it back, still under the same agent.
+    await $.tool.call({ tool: 'Read', file_path: '/p/x' } as never)
+    await clock.advance(32_000)
+    expect(await all()).toContain('stopped responding')
+    files['r1.json'] = runFile({ startedAt: T0 + 500, updatedAt: T0 + 38_000, note: 'back at work again' })
+    await clock.advance(1_000)
+    expect(await all()).toContain('back at work again')
+    expect(await all()).not.toContain('stopped responding')
+    await ui.press({ key: 'fold-lead' })
+    expect(await all()).not.toContain('Review the parser')
+    expect(await all()).not.toContain('Write the tests')
+    await ui.unmount()
+  })
+}

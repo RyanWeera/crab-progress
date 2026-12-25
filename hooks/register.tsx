@@ -25,7 +25,7 @@ import {
   mainLine,
   mainOf,
   mainSvg,
-  modelName,
+  modelOf,
   roleName,
   rowHeight,
   sameTask,
@@ -35,6 +35,8 @@ import {
   windowOf,
 } from './agents'
 import type { Line, TreeRow } from './agents'
+import { type ExternalRun, RUN_FILE_MAX, type WorkerCall, claimCall, mergeRuns, parseRun, startsRun } from './vendors'
+import { cleanId } from './to/hooks/data'
 
 const BLANK: Sess = { busy: false, startedAt: 0, lastActive: 0, doneAt: 0, tools: 0, edits: 0, prompt: '', lastTool: '', end: '' }
 const FLAT: Bar = { from: 0, to: 0, at: 0, ref: 0, movedAt: 0, bigAt: 0 }
@@ -215,7 +217,54 @@ async function worldTick($: EngineInterface): Promise<void> {
   const at = await $.clock.now()
   if (at - worldAt < SLOW_MS && isQuiet(await read($, sess), at)) return
   worldAt = at
+  await readRuns($, at)
   await refresh($)
+}
+
+// Models of other companies (and local ones) that the `ai-workers` command runs. It keeps one file
+// for each run; an unchanged file, or that of a finished run, is not read again.
+type RunFile = { mtimeMs: number; size: number; run: ExternalRun | null; parentId?: string; isSettled: boolean }
+const runFiles = new Map<string, RunFile>()
+const workerCalls: WorkerCall[] = []
+const MAX_CALLS = 50
+let isReadingRuns = false
+
+async function readRuns($: EngineInterface, at: number): Promise<void> {
+  if (isReadingRuns) return
+  isReadingRuns = true
+  try {
+    const base = await $.env.get('LOCALAPPDATA')
+    if (!base) return
+    const dir = `${base}/ai-workers/runs/${cleanId(await $.session.id())}`
+    const entries = (await $.fs.list(dir)).filter(f => f.kind === 'file' && !f.isLink && f.name.endsWith('.json') && f.size <= RUN_FILE_MAX)
+    const newest = [...entries].sort((x, y) => y.mtimeMs - x.mtimeMs).slice(0, MAX_AGENTS)
+    const fresh: RunFile[] = []
+    const open: RunFile[] = []
+    for (const { name, mtimeMs, size } of newest) {
+      const path = `${dir}/${name}`
+      let file = runFiles.get(path)
+      if (file?.isSettled) continue
+      if (!file || file.mtimeMs !== mtimeMs || file.size !== size) {
+        const json = await $.fs.read(path).catch(() => null)
+        if (json === null) continue // tried again on the next tick
+        const run = parseRun(name.slice(0, -5), json, at)
+        if (run && !file?.run) fresh.push((file = { mtimeMs, size, run, isSettled: false }))
+        else file = { mtimeMs, size, run: run ?? file?.run ?? null, parentId: file?.parentId, isSettled: false }
+        runFiles.set(path, file)
+      }
+      if (file.run) open.push(file)
+    }
+    if (open.length === 0) return
+    fresh.sort((x, y) => x.run!.startedAt - y.run!.startedAt)
+    for (const file of fresh) file.parentId = claimCall(workerCalls, file.run!.startedAt)?.agentId
+    open.sort((x, y) => x.run!.startedAt - y.run!.startedAt)
+    await update($, agents, list => mergeRuns(list, open.map(f => ({ run: f.run!, parentId: f.parentId })), at, MAX_AGENTS))
+    for (const file of open) file.isSettled = file.run!.status !== 'running'
+  } catch {
+    // no folder: no external run in this session
+  } finally {
+    isReadingRuns = false
+  }
 }
 
 // A question or permission prompt is over (or at least something else happened): he is back at work.
@@ -430,6 +479,11 @@ export const register: Register = (on, options) => {
   })
   on('tool.call', async ($, e, next) => {
     const at = await $.clock.now()
+    // Remembered so that the run it starts is drawn under the agent that started it.
+    if (CMD_TOOLS[e.tool] && startsRun(String((e as unknown as { command?: unknown }).command ?? ''))) {
+      workerCalls.push({ agentId: e.agentId, at })
+      workerCalls.splice(0, workerCalls.length - MAX_CALLS)
+    }
     if (FILE_TOOLS.has(e.tool)) {
       const input = e as unknown as { file_path?: string; notebook_path?: string; path?: string; pattern?: string }
       const target = input.file_path ?? input.notebook_path ?? input.path ?? input.pattern
@@ -584,7 +638,7 @@ export const register: Register = (on, options) => {
         if ((run.stepDone ?? 0) >= (run.stepTotal ?? 0)) run.stepDone = run.stepTotal = run.stepNote = undefined
         return [...list.filter(a => a !== resumed), run]
       }
-      const round = 1 + list.filter(a => e.description && sameTask(a.description, e.description)).length
+      const round = 1 + list.filter(a => !a.vendor && e.description && sameTask(a.description, e.description)).length
       const run: AgentRun = {
         id: started.agentId ?? e.tool_use_id,
         agentId: started.agentId,
@@ -698,7 +752,7 @@ export const register: Register = (on, options) => {
         </Box>
       )
       const agentCard = (r: TreeRow) => {
-        const about = `${roleName(r.run, r.childCount > 0)}, ${modelName(r.run.model)}, ${r.run.status === 'running' ? 'running' : 'finished'}`
+        const about = `${roleName(r.run, r.childCount > 0)}, ${modelOf(r.run)}, ${r.run.status === 'running' ? 'running' : 'finished'}`
         return card(r.run.id, agentSvg(W, r, at, character, step), `${r.run.description}: ${about}`, rowHeight(W, r), r.childCount > 0 ? r.isFolded : null)
       }
       return (
@@ -728,6 +782,7 @@ export const register: Register = (on, options) => {
         <Box flexDirection="row">
           <Text dimColor>{l.first}</Text>
           {fold !== null && <Button key={`fold-${id}`} label={`${foldMark(fold)} `} plain onPress={() => toggleFold($, id)} />}
+          {l.mark && <Text color={l.color}>{l.mark}</Text>}
           <Text bold wrap="truncate-end">{l.title}</Text>
         </Box>
         <Text dimColor wrap="truncate-end">{l.next + l.meta}</Text>

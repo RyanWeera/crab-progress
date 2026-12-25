@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.0
+
+- New: models of other companies, and local ones, that the `ai-workers` command runs are rows in the Agents panel, under the agent that started them. Each vendor has its own pixel creature (Codex a robot, DeepSeek a whale, Antigravity an astronaut, local a llama, any other an alien), colour, dashed border and name badge, whatever the mascot; in the terminal a `◆` and the vendor's name. Their tokens, known costs and time count in the totals. A run with no known cost shows no price, and a running one with no heartbeat for 30 s shows as failed.
+
 ## 0.11.0
 
 - New: the Agents panel is a tree. The main chat is the first card, and every subagent sits under the agent that started it, with connector lines, a role badge, a status pill and "x/y completed". A card with children shows its own cost and the total of its branch. Parents fold. Finished branches move under **Finished**.
