@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.0
+
+- New: the used part of the 5-hour limit is written to `%LOCALAPPDATA%/ai-workers/claude-usage.json` when it changes, so that a hook outside the mod can move work to other models near the limit. The file holds the percentage, the reset time and the time of the reading, nothing else.
+
 ## 0.12.0
 
 - New: models of other companies, and local ones, that the `ai-workers` command runs are rows in the Agents panel, under the agent that started them. Each vendor has its own pixel creature (Codex a robot, DeepSeek a whale, Antigravity an astronaut, local a llama, any other an alien), colour, dashed border and name badge, whatever the mascot; in the terminal a `◆` and the vendor's name. Their tokens, known costs and time count in the totals. A run with no known cost shows no price, and a running one with no heartbeat for 30 s shows as failed.

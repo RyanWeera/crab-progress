@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
 import type { AgentRun, Bar, Character, Fx, Outfit, Panel, Run, Sess } from '../types'
 import { DIG_H, DIG_W, digSvg } from './dig'
@@ -37,6 +37,7 @@ import {
 import type { Line, TreeRow } from './agents'
 import { type ExternalRun, RUN_FILE_MAX, type WorkerCall, claimCall, mergeRuns, parseRun, startsRun } from './vendors'
 import { cleanId } from './to/hooks/data'
+import { USAGE_FILE, nextUsage } from './usage-file'
 
 const BLANK: Sess = { busy: false, startedAt: 0, lastActive: 0, doneAt: 0, tools: 0, edits: 0, prompt: '', lastTool: '', end: '' }
 const FLAT: Bar = { from: 0, to: 0, at: 0, ref: 0, movedAt: 0, bigAt: 0 }
@@ -267,6 +268,19 @@ async function readRuns($: EngineInterface, at: number): Promise<void> {
   }
 }
 
+// Tells programs outside the mod how much of the 5-hour limit is used (see usage-file.ts).
+async function shareUsage($: EngineInterface, limits: SessionRateLimit[]): Promise<void> {
+  try {
+    const base = await $.env.get('LOCALAPPDATA')
+    if (!base) return
+    const path = `${base}/${USAGE_FILE}`
+    const text = nextUsage(await $.fs.read(path).catch(() => null), limits, await $.clock.now())
+    if (text) await $.fs.write(path, text)
+  } catch {
+    // the next change of the limit writes it
+  }
+}
+
 // A question or permission prompt is over (or at least something else happened): he is back at work.
 async function clearAsk($: EngineInterface): Promise<void> {
   await update($, sess, s => (s.ask ? { ...s, ask: 0 } : s))
@@ -417,6 +431,12 @@ export const register: Register = (on, options) => {
     worldTimer?.cancel()
     worldTimer = $.clock.every(1000, () => void worldTick($))
     return started
+  })
+
+  // Raised after a turn and when a limit moves a whole point, so an idle session never writes an old figure.
+  on('session.measure', async ($, e, next) => {
+    if (e.changed.includes('rateLimits')) await shareUsage($, e.rateLimits)
+    return next(e)
   })
 
   on('prompt.submit', async ($, e, next) => {

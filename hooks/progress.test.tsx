@@ -7,6 +7,7 @@ import { agentLine, agentSvg, compactSvg, mainOf, mainSvg, outfitFor, roleName, 
 import { claimCall, mergeRuns, parseRun, rowOf, startsRun, vendorOf, vendorSvg } from './vendors'
 import { NO_PYTHON_REASON, checkpointPathFrom, dashboardFailed, freshHandoff, handoffFromMessages, isStubCheckpoint, prepareHandoff, type HandoffPort, type Msg } from './to/src/actions.ts'
 import { NOT_FOUND, findTokenOptimizerRoot, gather, resetLauncher, type DataIo } from './to/hooks/data.ts'
+import { nextUsage } from './usage-file'
 import type { AgentRun, Sess } from '../types'
 
 const BAND = { component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false, maxRows: 4, bodyColumns: 100 } as never } as const
@@ -719,6 +720,50 @@ test("Start fresh uses Token Optimizer's checkpoint and lean resume, and falls b
   expect(await freshHandoff(null, messages, input)).toMatchObject({ ok: true })
   expect(await freshHandoff(null, async () => null, input)).toEqual({ ok: false, reason: 'the conversation could not be read' })
   expect(await freshHandoff(ok({ capture: 'x' }).port, async () => null, input)).toEqual({ ok: false, reason: 'the checkpoint could not be saved' })
+})
+
+// --- the 5-hour limit for programs outside the mod ---
+
+const five = (percentUsed: number, resetsAt = 20_000_000) => [{ kind: 'five_hour', percentUsed, resetsAt: new Date(resetsAt).toISOString() }]
+
+test('the limit file changes only for news: not for the same value, a late answer, an older window or a missing figure', () => {
+  const at = 9_000_000
+  const has = (percent: number, resetsAt = 20_000_000) => JSON.stringify({ fiveHour: { percent, resetsAt }, at: at - 1 })
+  expect(nextUsage(null, five(91.5), at)).toBe('{"fiveHour":{"percent":91.5,"resetsAt":20000000},"at":9000000}')
+  for (const bad of ['', '{"fiveHour":{"per', 'null', '{"fiveHour":{"percent":"91"}}']) expect(nextUsage(bad, five(91), at)).toContain('"percent":91')
+  expect(nextUsage(has(91), five(91), at)).toBe(null)
+  expect(nextUsage(has(91), five(90), at)).toBe(null)
+  expect(nextUsage(has(91), five(92), at)).toContain('"percent":92')
+  // A much lower figure is real (another plan); so is a low one in a new window.
+  expect(nextUsage(has(91), five(20), at)).toContain('"percent":20')
+  expect(nextUsage(has(91), five(90, 38_000_000), at)).toContain('"percent":90')
+  expect(nextUsage(has(3, 38_000_000), five(99), at)).toBe(null)
+  expect(nextUsage(null, five(99, at - 1), at)).toBe(null)
+  expect(nextUsage(null, [{ kind: 'five_hour', percentUsed: 0 }], at)).toBe(null)
+  expect(nextUsage(null, [{ ...five(95)[0]!, kind: 'seven_day' }], at)).toBe(null)
+})
+
+test('a measured change of the limit is written once, with no session id', async ($, on) => {
+  mock.clock(on, { now: 9_000_000 })
+  mock.env(on, { LOCALAPPDATA: 'C:/Data' })
+  const writes: { path: string; text: string }[] = []
+  on('fs.read', () => {
+    const last = writes[writes.length - 1]
+    if (!last) throw new Error('ENOENT')
+    return { value: last.text } as never
+  })
+  on('fs.write', (_, e) => {
+    writes.push({ path: e.path.replace(/\\/g, '/'), text: e.text })
+    return { value: undefined } as never
+  })
+  on('session.measure', (_, e) => ({ changed: e.changed }) as never)
+  const measure = (percent: number, changed: string[]) => $.session.measure({ context: { window: 1 }, rateLimits: five(percent), changed } as never)
+  await measure(90, ['context'])
+  expect(writes).toEqual([])
+  await measure(90, ['context', 'rateLimits'])
+  await measure(90, ['rateLimits'])
+  await measure(92, ['rateLimits'])
+  expect(writes).toEqual([90, 92].map(percent => ({ path: 'C:/Data/ai-workers/claude-usage.json', text: `{"fiveHour":{"percent":${percent},"resetsAt":20000000},"at":9000000}` })))
 })
 
 // --- external agents (ai-workers) ---
