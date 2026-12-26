@@ -117,6 +117,8 @@ export type Panel = {
   isDoneCollapsed: boolean
   /** Ids of the agents whose own subagents are folded away; 'main' is the main chat. */
   folded?: string[]
+  /** The person closed the panel: only the person opens it again. */
+  isClosed?: boolean
 }
 
 // --- file tree (merged from the filetree mod, MIT, data-goblin/claude-code-filetree) ---

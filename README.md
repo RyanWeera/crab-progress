@@ -68,6 +68,11 @@ in the crab's style, under the progress row:
   that started it. Each card has a role badge, status, model, effort, context use, cost, elapsed time
   and its own progress bar. Parents fold. Each row's mascot dresses for what that agent is doing and
   cheers, then idles, when it finishes.
+- Over Remote Control the session's computer draws it, and the Claude desktop app on a second computer
+  shows the panel and the bar; that computer does not need the mod. Both views share one panel: folding
+  or closing it on one does the same on the other. While agents run and no view shows it, the bar has
+  "2 agents running · Show". A phone shows only the strolling crab. This follows from the
+  code of the app (20.3155.1.0) and is not tested on two computers yet, nor in a browser.
 
 ### A file tree (`/filetree`)
 - An IDE-style tree with git status that shimmers where Claude reads and writes. The desktop layout is
