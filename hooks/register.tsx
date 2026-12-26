@@ -9,16 +9,17 @@ import type { Dest } from './crab'
 import { BAR_H, BAR_Y, CHARACTERS, CRAB_H, CRAB_W, ITEM_COLOR, ITEM_DEST, PX, ROW_H, WIN, codeWindow, crabCss, crabSvg } from './crab'
 import { CHANGE_MS, MOVING, autoRatio, isIcedNow, isLong, pickOutfit, roamAt, winPose } from './classify'
 import {
-  HEADER_H,
   LINE_H,
   agentLine,
   agentSvg,
+  companyCosts,
+  compactHeight,
   compactSvg,
-  costOf,
   taskOutfit,
   ctxBar,
   gridSvg,
   gridTiles,
+  headerHeight,
   headerSvg,
   indentOf,
   mainHeight,
@@ -30,12 +31,16 @@ import {
   rowHeight,
   sameTask,
   summaryOf,
+  totalCost,
   totals,
   treeRows,
+  unpricedNote,
+  usageText,
   windowOf,
 } from './agents'
 import type { Line, TreeRow } from './agents'
 import { type ExternalRun, RUN_FILE_MAX, type WorkerCall, claimCall, mergeRuns, parseRun, startsRun } from './vendors'
+import { type Usage, costOf } from './prices'
 import { cleanId } from './to/hooks/data'
 import { USAGE_FILE, nextUsage } from './usage-file'
 
@@ -266,6 +271,12 @@ async function readRuns($: EngineInterface, at: number): Promise<void> {
   } finally {
     isReadingRuns = false
   }
+}
+
+// A model without an official price adds nothing to the row's cost, and marks it.
+const addCost = (a: AgentRun, model: string, usage: Usage, isRequest: boolean): Partial<AgentRun> => {
+  const cost = costOf(model, usage, isRequest)
+  return cost === null ? { isUnpriced: true } : { costUsd: a.costUsd + cost }
 }
 
 // Tells programs outside the mod how much of the 5-hour limit is used (see usage-file.ts).
@@ -617,7 +628,7 @@ export const register: Register = (on, options) => {
               ? {
                   model: usage.model || a.model,
                   tokens: a.tokens + usage.input_tokens + usage.output_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens,
-                  costUsd: a.costUsd + costOf(usage.model || a.model, usage, false),
+                  ...addCost(a, usage.model || a.model, usage, false),
                 }
               : {}),
           }
@@ -700,7 +711,7 @@ export const register: Register = (on, options) => {
           contextTokens: prompt + (usage.output_tokens || 0),
           contextMax: windowOf(model),
           tokens: a.tokens + prompt + (usage.output_tokens || 0),
-          costUsd: a.costUsd + costOf(model, usage, true),
+          ...addCost(a, model, usage, true),
           steps: a.steps + 1,
         }
       }),
@@ -752,13 +763,13 @@ export const register: Register = (on, options) => {
         return (
           <Box flexDirection="column" gap={1}>
             {isDigging && <Svg source={digSvg(at, touched.names, character)} alt="Claude digging through files" width={DIG_W} height={DIG_H} />}
-            <Svg source={compactSvg(W, list, at, t, character)} alt={`${list.length} agents, ${summaryOf(t)}`} width={W} height={40} />
+            <Svg source={compactSvg(W, list, at, t, character)} alt={`${list.length} agents, ${summaryOf(t)}`} width={W} height={compactHeight(W, t)} />
             {toggleCompact}
           </Box>
         )
       }
       const lines = 1 + (list.length === 0 ? 1 : 0) + (finished.length > 0 ? 1 : 0)
-      const gridH = (isDigging ? DIG_H : 0) + HEADER_H + lines * LINE_H + mainHeight(W) + [...live, ...shownDone].reduce((sum, r) => sum + rowHeight(W, r), 0)
+      const gridH = (isDigging ? DIG_H : 0) + headerHeight(W, t) + lines * LINE_H + mainHeight(W) + [...live, ...shownDone].reduce((sum, r) => sum + rowHeight(W, r), 0)
       const step = indentOf(W, rows)
       // An Svg takes no presses: the fold button lies over the corner its card leaves free.
       const card = (id: string, source: string, alt: string, height: number, fold: boolean | null) => (
@@ -782,7 +793,7 @@ export const register: Register = (on, options) => {
           ))}
           <Box flexDirection="column" position="absolute" top={0} left={0} right={0}>
             {isDigging && <Svg source={digSvg(at, touched.names, character)} alt="Claude digging through files" width={DIG_W} height={DIG_H} />}
-            <Svg source={headerSvg(W, at, t)} alt={summaryOf(t)} width={W} height={HEADER_H} />
+            <Svg source={headerSvg(W, t)} alt={summaryOf(t)} width={W} height={headerHeight(W, t)} />
             {toggleCompact}
             {card('main', mainSvg(W, main, at, character, step), `${main.title}: main chat, ${main.doneCount} of ${main.childCount} subagents completed`, mainHeight(W), main.childCount > 0 ? isMainFolded : null)}
             {list.length === 0 && <Text dimColor>No subagents yet.</Text>}
@@ -817,8 +828,15 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between">
-          <Text dimColor>{summaryOf(t)}</Text>
+          <Text dimColor>{usageText(t)}</Text>
           {toggleCompact}
+        </Box>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+          {companyCosts(t).map(c => (
+            <Text key={`cost-${c.label}`} color={c.tone[1]}>{`${c.label} ${c.value}`}</Text>
+          ))}
+          <Text key="cost-total" bold>{`Total ${totalCost(t)}`}</Text>
+          {t.unpriced > 0 && <Text key="cost-note" dimColor>{unpricedNote(t)}</Text>}
         </Box>
         {!p.isCompact && lineRow('main', mainLine(main), main.childCount > 0 ? isMainFolded : null)}
         {list.length === 0 && <Text dimColor>No subagents yet.</Text>}

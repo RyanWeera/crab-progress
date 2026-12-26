@@ -2,7 +2,7 @@ import type { AgentRun, Character, Outfit, Run, Sess } from '../types'
 import * as chibi from './chibi'
 import { CRAB_H, CRAB_W, ITEM_COLOR, ITEM_DEST, crabCss, crabSvg } from './crab'
 import { CHANGE_MS, pickOutfit } from './classify'
-import { type Vendor, vendorCss, vendorOf, vendorSvg } from './vendors'
+import { COMPANIES, type Tone, type Vendor, companyOf, vendorCss, vendorOf, vendorSvg } from './vendors'
 
 // Subagent panel drawing, ported from savvy-progress (MIT, JohnnyVizz/claude-kit) into this
 // mod. Pure functions only: the hooks that feed it live in register.tsx.
@@ -16,48 +16,6 @@ const ELLIPSIS = '…'
 const APPROX = '≈'
 
 // --- model facts -----------------------------------------------------------
-
-type Price = [input: number, output: number, cacheRead: number, cacheWrite: number]
-
-// USD per million tokens; the first row that matches the model id wins. Cache writes are
-// priced at the 1-hour rate (2x input), which is what Claude Code writes on a subscription.
-const PRICES: [RegExp, Price][] = [
-  [/(fable|mythos)-5-1/, [10, 50, 0.25, 20]],
-  [/fable|mythos/, [10, 50, 1, 20]],
-  [/opus-5-5/, [4, 20, 0.2, 8]],
-  [/opus/, [5, 25, 0.5, 10]],
-  [/sonnet-5-5/, [2, 10, 0.1, 4]],
-  [/sonnet-5/, [2, 10, 0.2, 4]],
-  [/sonnet/, [3, 15, 0.3, 6]],
-  [/haiku-5-5/, [0.1, 0.5, 0.01, 0.2]],
-  [/haiku/, [1, 5, 0.1, 2]],
-]
-const HAIKU_LONG_PROMPT = 100_000
-const HAIKU_LONG: Price = [0.5, 2.5, 0.05, 1]
-
-export type Usage = {
-  input_tokens: number
-  output_tokens: number
-  cache_read_input_tokens: number
-  cache_creation_input_tokens: number
-}
-
-const priceOf = (model: string, prompt: number): Price => {
-  const id = model.toLowerCase()
-  if (prompt > HAIKU_LONG_PROMPT && /haiku-5-5/.test(id)) return HAIKU_LONG
-  return PRICES.find(([re]) => re.test(id))?.[1] ?? [4, 20, 0.2, 8]
-}
-
-// `isRequest` says the usage is one model request, which is what a prompt-length price is
-// set by; a turn's sum is priced at the model's ordinary prices.
-export const costOf = (model: string, u: Usage, isRequest: boolean): number => {
-  const prompt = isRequest ? (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0) : 0
-  const [i, o, r, w] = priceOf(model, prompt)
-  return (
-    ((u.input_tokens || 0) * i + (u.output_tokens || 0) * o + (u.cache_read_input_tokens || 0) * r + (u.cache_creation_input_tokens || 0) * w) /
-    1e6
-  )
-}
 
 export const windowOf = (model: string): number => (/haiku-4|claude-3/i.test(model) ? 200_000 : 1_000_000)
 
@@ -156,9 +114,25 @@ export const totals = (list: AgentRun[], at: number) => {
   const tokens = list.reduce((s, a) => s + a.tokens, 0)
   const start = Math.min(...list.map(a => a.startedAt))
   const end = Math.max(...list.map(a => a.endedAt ?? Math.max(at, a.startedAt)))
-  return { cost, tokens, time: list.length ? end - start : 0 }
+  const by = { anthropic: 0, google: 0, openai: 0, other: 0 }
+  for (const a of list) by[companyOf(a)] += a.costUsd
+  return { cost, by, unpriced: list.filter(a => a.isUnpriced).length, tokens, time: list.length ? end - start : 0 }
 }
 export type Totals = ReturnType<typeof totals>
+
+// The total adds up the amounts as they are shown, in whole cents, so that a reader's sum agrees.
+const cents = (usd: number): number => Math.round(usd * 100)
+const dollars = (usd: number, shown: number): string => (usd > 0 && shown === 0 ? '<$0.01' : `$${(shown / 100).toFixed(2)}`)
+/** The cost of each company; the three big ones always, the rest only when there is any. */
+export const companyCosts = (t: Totals): { label: string; tone: Tone; value: string }[] =>
+  COMPANIES.filter(c => c.id !== 'other' || t.by.other > 0).map(c => ({ label: c.label, tone: c.tone, value: dollars(t.by[c.id], cents(t.by[c.id])) }))
+export const totalCost = (t: Totals): string => {
+  const value = dollars(t.cost, Object.values(t.by).reduce((sum, usd) => sum + cents(usd), 0))
+  return value.startsWith('<') ? value : APPROX + value
+}
+/** Says that the total is not complete. */
+export const unpricedNote = (t: Totals): string => (t.unpriced > 0 ? `+ ${t.unpriced} without a price` : '')
+export const usageText = (t: Totals): string => `${fmtTokens(t.tokens)} tokens ${DOT} ${fmtTime(t.time)}`
 
 // --- who manages whom ------------------------------------------------------
 
@@ -176,6 +150,8 @@ export type TreeRow = {
   lines: boolean[]
   /** Its own cost and that of everything beneath it. */
   treeCost: number
+  /** How many runs in that sum have no known price. */
+  treeUnpriced: number
   /** False when nothing in its whole top-level branch is running: it goes under Finished. */
   isLive: boolean
 }
@@ -203,6 +179,7 @@ export const treeRows = (list: AgentRun[], folded: readonly string[] = []): Tree
   const kidsOf = (a: AgentRun): AgentRun[] => under.get(a.id) ?? []
   const isLive = (a: AgentRun): boolean => a.status === 'running' || kidsOf(a).some(isLive)
   const costUnder = (a: AgentRun): number => kidsOf(a).reduce((sum, k) => sum + costUnder(k), a.costUsd)
+  const unpricedUnder = (a: AgentRun): number => kidsOf(a).reduce((sum, k) => sum + unpricedUnder(k), a.isUnpriced ? 1 : 0)
   const rows: TreeRow[] = []
   const add = (siblings: AgentRun[], lines: boolean[], live: boolean): void =>
     siblings.forEach((run, i) => {
@@ -210,7 +187,7 @@ export const treeRows = (list: AgentRun[], folded: readonly string[] = []): Tree
       const isLast = i === siblings.length - 1
       const isFolded = kids.length > 0 && folded.includes(run.id)
       const doneCount = kids.filter(k => k.status === 'done').length
-      rows.push({ run, depth: lines.length, childCount: kids.length, doneCount, isFolded, isLast, lines, treeCost: costUnder(run), isLive: live })
+      rows.push({ run, depth: lines.length, childCount: kids.length, doneCount, isFolded, isLast, lines, treeCost: costUnder(run), treeUnpriced: unpricedUnder(run), isLive: live })
       if (!isFolded) add(kids, [...lines, !isLast], live)
     })
   add(roots.filter(isLive), [], true)
@@ -233,15 +210,16 @@ const vendorStats = (a: AgentRun, at: number): string =>
   ]
     .filter(Boolean)
     .join(` ${DOT} `)
-const statsOf = ({ run: a, childCount, treeCost }: TreeRow, at: number): string =>
+// A narrow card leaves out a parent's context tokens (the percent stays), so that its total fits.
+const statsOf = ({ run: a, childCount, treeCost, treeUnpriced }: TreeRow, at: number, isNarrow = false): string =>
   a.vendor ? vendorStats(a, at) :
-  `ctx ${ctxOf(a)}% ${DOT} ${fmtTokens(a.contextTokens)} ${DOT} ${APPROX}${fmtCost(a.costUsd)}${childCount > 0 ? ` (${APPROX}${fmtCost(treeCost)} total)` : ''} ${DOT} ${fmtTime(elapsed(a, at))}`
+  `ctx ${ctxOf(a)}% ${DOT} ${isNarrow && childCount > 0 ? '' : `${fmtTokens(a.contextTokens)} ${DOT} `}${a.isUnpriced && a.costUsd === 0 ? 'no price' : APPROX + fmtCost(a.costUsd)}${childCount > 0 ? ` (${APPROX}${fmtCost(treeCost)} total${treeUnpriced ? ` + ${treeUnpriced} unpriced` : ''})` : ''} ${DOT} ${fmtTime(elapsed(a, at))}`
 
-export const summaryOf = (t: Totals): string => `${APPROX}${fmtCost(t.cost)}, ${fmtTokens(t.tokens)} tokens, ${fmtTime(t.time)}`
+export const summaryOf = (t: Totals): string =>
+  `${companyCosts(t).map(c => `${c.label} ${c.value}`).join(', ')}, Total ${[totalCost(t), unpricedNote(t)].filter(Boolean).join(' ')}, ${fmtTokens(t.tokens)} tokens, ${fmtTime(t.time)}`
 
 // --- roles -----------------------------------------------------------------
 
-type Tone = [light: string, dark: string]
 type RoleKind = { label: string; tone: Tone; icon: string; pose?: chibi.ChibiPose }
 
 // Icons are strokes in a 12 px box.
@@ -302,30 +280,39 @@ export const gridSvg = (W: number, H: number): string => `<svg xmlns="http://www
 <rect width="${W}" height="${H}" fill="url(#g)"/>
 </svg>`
 
-export const HEADER_H = 46
-const TILE_ICON = {
-  cost: 'M10.8 6a4.8 4.8 0 1 1-9.6 0 4.8 4.8 0 0 1 9.6 0zM7.6 4.3C6.9 3.4 4.6 3.5 4.6 4.8c0 1.4 3 .9 3 2.4 0 1.3-2.4 1.4-3.2.4M6 2.7v6.6',
-  tokens: 'M6 1.2l4.8 2.4L6 6 1.2 3.6zM1.2 6L6 8.4 10.8 6M1.2 8.4L6 10.8l4.8-2.4',
-  time: 'M10.8 6a4.8 4.8 0 1 1-9.6 0 4.8 4.8 0 0 1 9.6 0zM6 3.2V6l2 1.4',
-}
-
 const icon = (path: string, x: number, y: number, size: number, cls: string): string =>
   `<path class="${cls}" transform="translate(${x} ${y}) scale(${size / 12})" d="${path}" fill="none" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>`
 const label = (cls: string, x: number, y: number, size: number, s: string, more = ''): string =>
   s && `<text class="${cls}" x="${x}" y="${y}" font-family="${FONT}" font-size="${size}" font-variant-numeric="tabular-nums" ${more}>${xml(s)}</text>`
 const END = 'text-anchor="end"'
 
-export const headerSvg = (W: number, at: number, t: Totals): string => {
-  const gap = 6
-  const tw = (W - gap * 2) / 3
-  const hasIcon = tw >= 104
-  const tile = (i: number, k: string, path: string, v: string): string => {
-    const x = i * (tw + gap)
-    const tx = x + (hasIcon ? 34 : 9)
-    return `<rect class="tile" x="${x + 0.5}" y="0.5" width="${tw - 1}" height="41" rx="8"/>${hasIcon ? icon(path, x + 10, 13, 16, 'cn') : ''}
-${label('s', tx, 16, 11, k)}${label('t', tx, 34, 15, v, 'font-weight="600"')}`
+/** The header sets the costs side by side, or one under the other in a narrow pane. */
+const COST_W = 92
+const LIST_LINE = 18
+const isListed = (W: number, t: Totals): boolean => W < (companyCosts(t).length + 1) * COST_W + 12
+export const headerHeight = (W: number, t: Totals): number => (isListed(W, t) ? (companyCosts(t).length + 1) * LIST_LINE + 37 : 66)
+export const headerSvg = (W: number, t: Totals): string => {
+  const H = headerHeight(W, t)
+  const costs = companyCosts(t)
+  const note = unpricedNote(t)
+  const right = W - 11
+  const isList = isListed(W, t)
+  const colW = (W - 12) / (costs.length + 1)
+  const dot = (i: number, x: number, y: number): string => `<circle class="c${i}-f" cx="${x}" cy="${y}" r="3.5"/>`
+  const cost = ({ label: name, value }: { label: string; value: string }, i: number): string => {
+    const y = 17 + i * LIST_LINE
+    const x = 11 + i * colW
+    return isList
+      ? `${dot(i, 14.5, y - 4)}${label('s', 24, y, 12, name)}${label('t', right, y, 13, value, `${END} font-weight="600"`)}`
+      : `${dot(i, x + 3.5, 13)}${label('s', x + 12, 17, 11, name)}${label('t', x, 36, 15, value, 'font-weight="600"')}`
   }
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${HEADER_H}" viewBox="0 0 ${W} ${HEADER_H}">${PANE_CSS}${tile(0, 'Cost', TILE_ICON.cost, APPROX + fmtCost(t.cost))}${tile(1, 'Tokens', TILE_ICON.tokens, fmtTokens(t.tokens))}${tile(2, 'Time', TILE_ICON.time, fmtTime(t.time))}</svg>`
+  const totalY = 21 + costs.length * LIST_LINE
+  const totalX = 11 + costs.length * colW
+  const total = isList
+    ? `<path class="cn" d="M11 ${totalY - 15.5}H${right}"/>${label('t', 11, totalY, 13, 'Total', 'font-weight="600"')}${label('s', 46, totalY, 10.5, note)}${label('t', right, totalY, 14, totalCost(t), `${END} font-weight="700"`)}`
+    : `<path class="cn" d="M${totalX - 9} 8V39"/>${label('t', totalX, 17, 11, 'Total', 'font-weight="600"')}${label('t', totalX, 36, 15, totalCost(t), 'font-weight="700"')}${totalX + textWidth(note, 10.5) <= right ? label('s', totalX, H - 13, 10.5, note) : label('s', right, H - 13, 10.5, note, END)}`
+  const css = `<style>${costs.map((c, i) => toneCss(`c${i}`, c.tone)).join('')}</style>`
+  return svg(W, H, css, `<rect class="tile" x="0.5" y="0.5" width="${W - 1}" height="${H - 5}" rx="8"/>${costs.map(cost).join('')}${total}${label('s', 11, H - 13, 11, usageText(t))}`)
 }
 
 type Status = { label: string; tone?: Tone; mark: 'dot' | 'check' | 'cross'; isLive?: boolean }
@@ -521,7 +508,7 @@ export const agentSvg = (W: number, row: TreeRow, at: number, character: Charact
     title: a.description || a.type,
     activity: activity.filter(Boolean).join(` ${DOT} `),
     facts: factsOf(a),
-    stats: statsOf(row, at),
+    stats: statsOf(row, at, W < NARROW),
     ...countOf(row),
     fallback: ctxOf(a) / 100,
     canFold: row.childCount > 0,
@@ -573,6 +560,24 @@ export const mainSvg = (W: number, m: Main, at: number, character: Character, st
     art: (x, y, size) => mascot(character, 'orchestrator', m.outfit, m.isRunning, x, y, size),
   })
 
+// The costs under the row of mascots, on as many lines as they need.
+const COST_LINE = 16
+const costFlow = (W: number, t: Totals): { label: string; value: string; note: string; x: number; line: number }[] => {
+  let x = 0
+  let line = 0
+  return [...companyCosts(t).map(c => ({ ...c, note: '' })), { label: 'Total', value: totalCost(t), note: unpricedNote(t) }].map(c => {
+    const w = 11 + textWidth(`${c.label} ${c.value} ${c.note}`, 11)
+    if (x > 0 && x + w > W) {
+      x = 0
+      line += 1
+    }
+    const at = { label: c.label, value: c.value, note: c.note, x, line }
+    x += w + 12
+    return at
+  })
+}
+export const compactHeight = (W: number, t: Totals): number => 40 + (costFlow(W, t).at(-1)!.line + 1) * COST_LINE + 2
+
 const COMPACT_STEP = 40
 // In the row of mascots a vendor's creature stands on a dashed line of its colour.
 const vendorChip = (v: Vendor, status: AgentRun['status'], x: number): string =>
@@ -597,12 +602,17 @@ export const compactSvg = (W: number, list: AgentRun[], at: number, t: Totals, c
     shown += 1
   }
   const more = ordered.length - shown
+  const costs = costFlow(W, t).map((c, i) => {
+    const y = 40 + c.line * COST_LINE + 12
+    const isTotal = c.label === 'Total'
+    return `${isTotal ? '' : `<circle class="c${i}-f" cx="${c.x + 3.5}" cy="${y - 4}" r="3.5"/>`}<text class="s" x="${c.x + (isTotal ? 0 : 11)}" y="${y}" font-family="${FONT}" font-size="11">${c.label} <tspan class="t" font-weight="600">${xml(c.value)}</tspan> ${c.note}</text>`
+  })
   return svg(
     W,
-    40,
-    `${mascotCss(at, character)}${ordered.some(a => a.vendor) ? vendorCss(at) : ''}`,
+    compactHeight(W, t),
+    `<style>${companyCosts(t).map((c, i) => toneCss(`c${i}`, c.tone)).join('')}</style>${mascotCss(at, character)}${ordered.some(a => a.vendor) ? vendorCss(at) : ''}`,
     `${body}${more ? label('s', shown * COMPACT_STEP + 4, 26, 12, `+${more}`) : ''}
-${label('s', W, 26, 12, `${APPROX}${fmtCost(t.cost)} ${DOT} ${fmtTokens(t.tokens)} ${DOT} ${fmtTime(t.time)}`, END)}`,
+${label('s', W, 26, 12, `${fmtTokens(t.tokens)} ${DOT} ${fmtTime(t.time)}`, END)}${costs.join('')}`,
   )
 }
 

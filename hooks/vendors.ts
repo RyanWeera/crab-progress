@@ -1,4 +1,5 @@
 import type { AgentRun, AgentStatus } from '../types'
+import { type Company, costOf, makerOf } from './prices'
 
 // Subagents that are other companies' models (or local ones), started with the `ai-workers`
 // command: reading its run files, and how each vendor looks in the agents panel. Pure functions
@@ -20,7 +21,11 @@ export type ExternalRun = {
   startedAt: number
   updatedAt: number
   endedAt: number | null
-  tokens: number
+  tokensIn: number
+  /** The part of `tokensIn` that came from the cache. */
+  tokensCached: number
+  tokensOut: number
+  /** A real charge, when the service said it. */
   costUsd: number | null
   steps: number
   note: string
@@ -44,6 +49,7 @@ export const parseRun = (name: string, json: string, at: number): ExternalRun | 
   const { status, startedAt, updatedAt, endedAt } = r
   if (!provider || (status !== 'running' && status !== 'done' && status !== 'failed') || !isTime(startedAt) || !isTime(updatedAt)) return null
   const start = Math.min(startedAt, at)
+  const tokensIn = Math.round(amount(r.tokensIn, 1e12))
   const past = (t: number): number => Math.max(start, Math.min(t, at))
   return {
     id: `ext:${name}`,
@@ -55,16 +61,32 @@ export const parseRun = (name: string, json: string, at: number): ExternalRun | 
     startedAt: start,
     updatedAt: past(updatedAt),
     endedAt: isTime(endedAt) ? past(endedAt) : null,
-    tokens: Math.round(amount(r.tokensIn, 1e12) + amount(r.tokensOut, 1e12)),
-    costUsd: typeof r.costUsd === 'number' ? amount(r.costUsd, 1e6) : null,
+    tokensIn,
+    tokensCached: Math.round(amount(r.tokensCached, tokensIn)),
+    tokensOut: Math.round(amount(r.tokensOut, 1e12)),
+    costUsd: typeof r.costUsd === 'number' && r.costUsd >= 0 ? amount(r.costUsd, 1e6) : null,
     steps: Math.round(amount(r.steps, 1e6)),
     note: text(r.note, 160),
   }
 }
 
+// What a run cost in USD, or null when nobody can tell. A run holds many requests and its file only
+// their sum: it is priced at the ordinary tier, not the one for long prompts, and without cache writes.
+const runCost = (r: ExternalRun, status: AgentStatus): number | null => {
+  if (r.provider === 'local') return 0
+  if (r.costUsd !== null) return r.costUsd
+  const hasTokens = r.tokensIn + r.tokensOut > 0
+  // Refused before it began: no sign-in, or a limit.
+  if (r.status === 'failed' && !hasTokens && r.steps === 0) return 0
+  // The file does not say what the picture or video itself cost, nor what a run without figures used.
+  if (r.mode === 'image' || r.mode === 'video' || (!hasTokens && (status !== 'running' || r.steps > 0))) return null
+  return costOf(r.model, { input_tokens: r.tokensIn - r.tokensCached, cache_read_input_tokens: r.tokensCached, cache_creation_input_tokens: 0, output_tokens: r.tokensOut }, false, r.startedAt)
+}
+
 export const rowOf = (r: ExternalRun, at: number, parentId?: string): AgentRun => {
   const isStale = r.status === 'running' && at - r.updatedAt > STALE_MS
   const status = isStale ? 'failed' : r.status
+  const cost = runCost(r, status)
   return {
     id: r.id,
     vendor: r.provider,
@@ -77,9 +99,9 @@ export const rowOf = (r: ExternalRun, at: number, parentId?: string): AgentRun =
     endedAt: status === 'running' ? undefined : r.endedAt ?? r.updatedAt,
     contextTokens: 0,
     contextMax: 0,
-    tokens: r.tokens,
-    costUsd: r.costUsd ?? 0,
-    isUnpriced: r.costUsd === null || undefined,
+    tokens: r.tokensIn + r.tokensOut,
+    costUsd: cost ?? 0,
+    isUnpriced: cost === null || undefined,
     steps: r.steps,
     round: 1,
     stepNote: (isStale ? 'stopped responding' : r.note) || undefined,
@@ -89,8 +111,8 @@ export const rowOf = (r: ExternalRun, at: number, parentId?: string): AgentRun =
 /** An `ai-workers` command that started: the subagent it ran in, or undefined for the main chat. */
 export type WorkerCall = { agentId?: string; at: number; isUsed?: boolean }
 
-/** Only `ask` and `code` start a run; `list`, `room` and a build in the project's folder do not. */
-export const startsRun = (command: string): boolean => command.includes('ai-workers') && /\s(ask|code)\s+["']?[\w-]+\//.test(command)
+/** Only these four start a run; `list`, `room` and a build in the project's folder do not. */
+export const startsRun = (command: string): boolean => command.includes('ai-workers') && /\s(ask|code|image|video)\s+["']?[\w-]+\//.test(command)
 
 /** A run starts at most this long after its call, unless the same command starts several runs. */
 const START_MS = 5_000
@@ -125,7 +147,8 @@ export const mergeRuns = (list: AgentRun[], runs: { run: ExternalRun; parentId?:
 
 type Fill = (x: number, y: number, w: number, h: number, c: string, cls?: string) => void
 type Creature = 'codex' | 'deepseek' | 'antigravity' | 'local' | 'other'
-export type Vendor = { creature: Creature; label: string; tone: [light: string, dark: string] }
+export type Tone = [light: string, dark: string]
+export type Vendor = { creature: Creature; label: string; tone: Tone }
 
 const INK = '#1F1E1D'
 const OTHER: Vendor = { creature: 'other', label: '', tone: ['#4B5563', '#A9B2BE'] }
@@ -140,6 +163,16 @@ const VENDORS: Record<string, Vendor> = {
 }
 export const vendorOf = (provider: string): Vendor =>
   Object.hasOwn(VENDORS, provider) ? VENDORS[provider]! : { ...OTHER, label: provider.charAt(0).toUpperCase() + provider.slice(1) }
+
+// The companies the costs are shown for, in this order. A cost counts for the maker of the model, not
+// for the service that ran it. Claude has the crab's orange.
+export const COMPANIES: { id: Company; label: string; tone: Tone }[] = [
+  { id: 'anthropic', label: 'Anthropic', tone: ['#B9540F', '#F08A3C'] },
+  { id: 'google', label: 'Google', tone: VENDORS.antigravity!.tone },
+  { id: 'openai', label: 'OpenAI', tone: VENDORS.codex!.tone },
+  { id: 'other', label: 'Other', tone: OTHER.tone },
+]
+export const companyOf = (a: AgentRun): Company => (!a.vendor ? 'anthropic' : a.vendor === 'local' ? 'other' : makerOf(a.model).company)
 
 // Open eyes while it runs, happy ones when it is done, crosses when it failed; `x`,`y` is the corner of a 3x3 box.
 const eye = (f: Fill, status: AgentStatus, x: number, y: number, c: string): void => {

@@ -64,7 +64,7 @@ in the crab's style, under the progress row:
 - Idle sessions stand still and redraw rarely, and session switches do not wait on its reads.
 
 ### A subagents panel (`/agents-info`)
-- Cost, tokens and time up top, then a tree: the main chat first, and every subagent under the agent
+- The cost of Anthropic, Google and OpenAI models and their total, tokens and time up top, then a tree: the main chat first, and every subagent under the agent
   that started it. Each card has a role badge, status, model, effort, context use, cost, elapsed time
   and its own progress bar. Parents fold. Each row's mascot dresses for what that agent is doing and
   cheers, then idles, when it finishes.

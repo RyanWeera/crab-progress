@@ -85,7 +85,7 @@ export type AgentRun = {
   parentId?: string
   /** Another company's model (or a local one) that `ai-workers` ran: its provider name. Absent for Claude's own subagents. */
   vendor?: string
-  /** Nobody knows what it cost (a local or plan-paid run): show no price. */
+  /** Its model has no official price, or its figures are missing: `costUsd` is not the whole cost. */
   isUnpriced?: boolean
   type: string
   description: string
