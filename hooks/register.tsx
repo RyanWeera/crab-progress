@@ -298,14 +298,24 @@ async function clearAsk($: EngineInterface): Promise<void> {
   await update($, sess, s => (s.ask ? { ...s, ask: 0 } : s))
 }
 
-// Opens the agents panel, or closes it when it is up; true when it ends up open.
-async function togglePane($: EngineInterface): Promise<boolean> {
-  const isOpen = (await $.ui.panes()).some(p => p.id === PANE)
-  if (isOpen) {
-    await $.ui.close({ id: PANE })
-    return false
-  }
+// Whether some view shows the agents panel. An open pane can also wait unseen: in a narrow terminal,
+// or while no attached app has a place for panes.
+async function isPaneUp($: EngineInterface): Promise<boolean> {
+  return (await $.ui.panes()).some(p => p.id === PANE && p.isPlaced)
+}
+
+async function openPane($: EngineInterface): Promise<void> {
   await $.ui.open({ id: PANE, title: 'Agents' })
+  await update($, panel, prev => ({ ...prev, isClosed: false }))
+}
+
+// Opens the agents panel, or closes it when it is up; true when it ends up open. A panel behind another
+// tab is closed first and then opened: only a new pane comes to the front (see openSettings in to/).
+async function togglePane($: EngineInterface): Promise<boolean> {
+  const pane = (await $.ui.panes()).find(p => p.id === PANE && p.isPlaced)
+  if (pane) await $.ui.close({ id: PANE })
+  if (pane?.isShown) return false
+  await openPane($)
   return true
 }
 
@@ -316,6 +326,12 @@ async function isAutonomous($: EngineInterface): Promise<boolean> {
 async function flipAutonomous($: EngineInterface): Promise<void> {
   await $.store.set('isAutonomous', !(await isAutonomous($)))
   await update($, flips, n => n + 1)
+}
+
+// The saved mascot, if there is one.
+async function loadMascot($: EngineInterface): Promise<void> {
+  const saved = await $.store.get('mascot')
+  if (typeof saved === 'string' && (CHARACTERS as string[]).includes(saved)) await update($, char, () => saved as Character)
 }
 
 async function switchTo($: EngineInterface, name: Character): Promise<{ text: string }> {
@@ -395,8 +411,8 @@ export const register: Register = (on, options) => {
     await update($, sess, s => ({ ...s, lastActive: at }))
     await update($, now, () => at)
     // The registrations are independent: made together, they do not hold a session switch one by one.
-    const [saved] = await Promise.all([
-      $.store.get('mascot'),
+    await Promise.all([
+      loadMascot($),
       $.tool.register({
         name: 'progress',
         description:
@@ -437,12 +453,27 @@ export const register: Register = (on, options) => {
       }),
       ...CHARACTERS.filter(name => name !== 'claude').map(name => $.command.register({ name, description: `Turn the mascot into the ${name}` })),
     ])
-    if (typeof saved === 'string' && (CHARACTERS as string[]).includes(saved)) await update($, char, () => saved as Character)
-    void $.ui.open({ id: PANE, title: 'Agents' })
+    void openPane($)
     // One timer however many sessions start: a second one would double every redraw for good.
     worldTimer?.cancel()
     worldTimer = $.clock.every(1000, () => void worldTick($))
     return started
+  })
+
+  // A second computer joins over Remote Control. The engine seats an open pane there by itself, also
+  // one that waits; this brings back a lost one (the engine drops a pane whose drawing failed), and
+  // never one that the person closed. Before `session.start` there is none to bring back.
+  on('session.attach', { surface: /^(desktop|vscode)$/ }, async ($, e, next) => {
+    const joined = await next(e)
+    if (worldTimer && !(await read($, panel)).isClosed && !(await $.ui.panes()).some(p => p.id === PANE)) await openPane($)
+    return joined
+  })
+
+  // The close mark, on any computer, or `/agents-info`. A pane that the engine drops does not come here.
+  on('ui.close', { id: PANE }, async ($, e, next) => {
+    const closed = await next(e)
+    await update($, panel, prev => ({ ...prev, isClosed: true }))
+    return closed
   })
 
   // Raised after a turn and when a limit moves a whole point, so an idle session never writes an old figure.
@@ -461,8 +492,8 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // The engine's own /compact (and the auto one) and /clear: a banner while it runs, then for FX_MS.
-  // A failed banner write never stops or changes the compaction or the clear.
+  // The engine's own /compact (and the auto one): a banner while it runs, then for FX_MS.
+  // A failed banner write never stops or changes the compaction.
   on('session.compact', { trigger: /^(manual|auto|plugin)$/ }, async ($, e, next) => {
     if (e.agentId) return next(e)
     try {
@@ -483,14 +514,17 @@ export const register: Register = (on, options) => {
     }
   })
 
-  on('command.run', { command: 'clear' }, async ($, e, next) => {
+  // After a /clear, which drops every atom and is followed by no `session.start`: the mascot again, and a banner.
+  on('classic.SessionStart', { source: 'clear' }, async ($, e, next) => {
+    const cleared = await next(e)
     try {
+      await loadMascot($)
       const at = await $.clock.now()
       await update($, fx, () => ({ kind: 'clear', at, until: at + FX_MS }))
     } catch {
       // no banner
     }
-    return next(e)
+    return cleared
   })
 
   on('tool.call', { tool: TOOL }, async ($, e) => {
@@ -963,7 +997,11 @@ export const register: Register = (on, options) => {
     const { Box, Text } = ui
 
     if (e.surface !== 'terminal' && 'Svg' in ui) {
-      const { Svg } = ui
+      const { Svg, Button } = ui
+      // The way back to a panel that no view shows. The agents are read only then: each step of
+      // one would redraw the band. `panel` is read so that a close redraws it at once.
+      await read($, panel)
+      const running = (await isPaneUp($).catch(() => true)) ? 0 : (await read($, agents)).filter(a => a.status === 'running').length
       const width = Math.max(180, Math.min(1600, (e.props.bodyColumns || 100) * 8 - 40))
       // `below` holds the Token Optimizer rows (its hook sits beneath ours), so the gap sets them apart.
       const dozing = fxKind === 'compact'
@@ -971,6 +1009,7 @@ export const register: Register = (on, options) => {
         <Box flexDirection="column" rowGap={1}>
           <Svg source={dozing ? dozerSvg(b, at, width, character, f.at) : rowSvg(b, at, shown, width, isWalking, roam ? { from: roam.now.x, to: roam.next.x } : null, character, isChanging ? { item, age, dest: ITEM_DEST[pose] } : undefined, settle)} alt={dozing ? 'compacting' : `${word}: ${pct}`} width={width} height={H} />
           {fxKind && !dozing && <Svg source={fxSvg(fxKind, width)} alt={FX_LABEL[fxKind]} width={width} height={26} />}
+          {running > 0 && <Button key="show-agents" label={`${running} agent${running === 1 ? '' : 's'} running \u00b7 Show`} plain onPress={() => openPane($)} />}
           {below}
         </Box>
       )

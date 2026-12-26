@@ -1,4 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
 
 import { CHARACTERS, ITEM_COLOR, crabCss, crabSvg } from './crab'
 import { digSvg } from './dig'
@@ -348,10 +349,30 @@ test('a big jump in the bar sends him sprinting', async ($, on) => {
   await ui.unmount()
 })
 
-test('/clear plays a banner that goes away', async ($, on) => {
+test('/clear keeps the mascot and plays a banner that goes away', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
-  on('command.run', { command: 'clear' }, () => ({ text: '' }) as never)
+  mock.store(on)
+  mock.env(on, {})
+  on('classic.SessionStart', () => ({}) as never)
+  // the file tree starts over on the same event
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('process.run', () => ({ value: { stdout: '', stderr: '', exitCode: 1 } }) as never)
+  on('fs.list', () => ({ value: [] }))
+  // The engine's /clear: every value the mod set so far is gone, and the classic event follows.
+  const gone = new Set<string>()
+  on('state.get', (_, e, next) => (gone.has(e.key) ? { value: { value: undefined, version: 0 } } : next(e)) as never)
+  on('state.set', (_, e, next) => {
+    gone.delete(e.key)
+    return next(e)
+  })
+  on('command.run', { command: 'clear' }, () => {
+    for (const key of ['char', 'fx']) gone.add(key)
+    return { text: '' } as never
+  })
+  await $.command.run({ command: 'mascot', args: 'frog' } as never)
   await $.command.run({ command: 'clear', args: '' } as never)
+  await $.classic.SessionStart({ source: 'clear' } as never)
   const has = async () => {
     const ui = await $.ui.mount({ plugin: 'crab-progress', surface: 'desktop', ...BAND })
     const found = (await ui.findAll({ type: 'Svg' })).some(s => String(s.props.source).includes('@keyframes a{'))
@@ -361,6 +382,58 @@ test('/clear plays a banner that goes away', async ($, on) => {
   expect(await has()).toBe(true)
   await clock.advance(5_000)
   expect(await has()).toBe(false)
+  const settings = await $.ui.mount({ plugin: 'crab-progress', surface: 'desktop', component: 'Pane', requestId: 'crab-settings', props: PANE_PROPS })
+  expect((await settings.find({ key: 'mascot-frog' }))?.props.variant).toBe('primary')
+  await settings.unmount()
+})
+
+test('/agents-info brings a panel behind another tab to the front, and closes one that shows', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  // As the desktop app has them: a new pane comes to the front, an open one keeps its place.
+  let panes = ['crab-agents', 'filetree']
+  let shown: string | undefined = 'filetree'
+  on('ui.open', (_, e) => {
+    if (!panes.includes(e.id)) {
+      panes.push(e.id)
+      shown = e.id
+    }
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', (_, e) => {
+    panes = panes.filter(id => id !== e.id)
+    if (shown === e.id) shown = panes.at(-1)
+    return { value: undefined }
+  })
+  on('ui.panes', () => ({ value: panes.map(id => ({ id, title: id, isShown: id === shown, isFocused: false, isPlaced: true })) }))
+  const toggle = async () => (await $.command.run({ command: 'agents-info', args: '' } as never)).text
+  expect(await toggle()).toBe('Agents panel opened.')
+  expect(shown).toBe('crab-agents')
+  expect(await toggle()).toBe('Agents panel closed.')
+  expect(panes).toEqual(['filetree'])
+})
+
+test('/filetree refuses a path that is no folder and keeps the tree', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  mock.env(on, {})
+  const titles: string[] = []
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  on('session.surfaces', () => ({ value: ['desktop'] }) as never)
+  on('ui.open', (_, e) => {
+    titles.push(String(e.title))
+    return { value: { isPlaced: true } }
+  })
+  on('process.run', () => ({ value: { stdout: '', stderr: '', exitCode: 1 } }) as never)
+  on('fs.list', () => ({ value: [] }))
+  on('fs.stat', (_, e) => {
+    if (e.path.endsWith('nope')) throw new Error('no such file')
+    return { value: { kind: e.path.endsWith('a.ts') ? 'file' : 'dir', size: 0, mtimeMs: 1, isLink: false } } as never
+  })
+  const show = async (args: string) => (await $.command.run({ command: 'filetree', args } as never)).text
+  expect(await show('src')).toBe('File tree on /p/src.')
+  expect(await show('nope')).toBe('No folder at /p/nope.')
+  expect(await show('a.ts')).toBe('No folder at /p/a.ts.')
+  expect(titles).toEqual(['Files: src'])
+  expect(await show('')).toContain('File tree on /p (follows the cwd)')
 })
 
 test('/compact puts him in a bulldozer that squashes the bar, in every character', async ($, on) => {
@@ -386,6 +459,111 @@ test('a Remote Control view only idles: no progress, no percent', async ($, on) 
   expect(src).not.toContain('<text')
   expect(src).not.toContain('class="c-drive')
   await ui.unmount()
+})
+
+// The engine's record of the Agents pane: absent, waiting unseen, or placed. `opens` counts the calls.
+type Seat = { pane?: 'waiting' | 'placed'; opens: number }
+const seatAgents = (on: Parameters<TestBody>[1], seat: Seat): void => {
+  on('ui.open', (_, e) => {
+    if (e.id === 'crab-agents') {
+      seat.pane = 'placed'
+      seat.opens += 1
+    }
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', (_, e) => {
+    if (e.id === 'crab-agents') seat.pane = undefined
+    return { value: undefined }
+  })
+  on('ui.panes', () => ({ value: seat.pane ? [{ id: 'crab-agents', title: 'Agents', isShown: true, isFocused: false, isPlaced: seat.pane === 'placed' }] : [] }))
+}
+
+for (const surface of ['desktop', 'vscode'] as const) {
+  test(`${surface}: the band offers the agents panel only while no view shows it and an agent runs`, async ($, on) => {
+    const clock = mock.clock(on, { now: 1_000_000 })
+    const seat: Seat = { pane: 'placed', opens: 0 }
+    seatAgents(on, seat)
+    on('agent.spawn', (_, e) => ({ model: 'claude-opus-5-5', agentId: e.description }) as never)
+    on('turn.complete', () => ({ text: '' }) as never)
+    const band = await $.ui.mount({ plugin: 'crab-progress', surface, ...BAND })
+    const offer = async (): Promise<unknown> => (await band.find({ key: 'show-agents' }))?.props.label
+
+    // Closed with no agent at work: as before.
+    await $.command.run({ command: 'agents-info', args: '' } as never)
+    expect(seat.pane).toBeUndefined()
+    expect(await offer()).toBeUndefined()
+    await $.command.run({ command: 'agents-info', args: '' } as never)
+    expect(seat.pane).toBe('placed')
+
+    for (const description of ['one', 'two']) await $.agent.spawn({ prompt: 'go', description, subagentType: 'general-purpose' } as never)
+    expect(await offer()).toBeUndefined()
+
+    // The person closes it on one computer: every band shows the way back at once.
+    await $.command.run({ command: 'agents-info', args: '' } as never)
+    await clock.advance(100)
+    expect(await offer()).toBe('2 agents running \u00b7 Show')
+    await $.turn.complete({ agentId: 'one', reason: 'answer', answer: 'ok' } as never)
+    await clock.advance(100)
+    expect(await offer()).toBe('1 agent running \u00b7 Show')
+    await band.press({ key: 'show-agents' })
+    await clock.advance(100)
+    expect(seat.pane).toBe('placed')
+    expect(await offer()).toBeUndefined()
+    await band.unmount()
+
+    // Open, but waiting for a view that has room.
+    seat.pane = 'waiting'
+    const other = await $.ui.mount({ plugin: 'crab-progress', surface, ...BAND })
+    expect((await other.find({ key: 'show-agents' }))?.props.label).toBe('1 agent running \u00b7 Show')
+    await $.command.run({ command: 'agents-info', args: '' } as never)
+    expect(seat.pane).toBe('placed')
+    await other.unmount()
+    const phone = await $.ui.mount({ plugin: 'crab-progress', surface: 'mobile', ...BAND })
+    seat.pane = undefined
+    expect(await phone.find({ key: 'show-agents' })).toBeUndefined()
+    await phone.unmount()
+  })
+}
+
+test('a second computer that joins gets a lost agents panel back, and never one the person closed', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  mock.store(on)
+  mock.env(on, {})
+  const seat: Seat = { opens: 0 }
+  seatAgents(on, seat)
+  on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
+  on('session.attach', (_, e) => ({ clientId: e.clientId }))
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  on('command.register', () => ({ value: undefined }) as never)
+  on('tool.register', () => ({ value: undefined }) as never)
+  on('process.run', () => ({ value: { stdout: '', stderr: '', exitCode: 1 } }) as never)
+  on('fs.list', () => ({ value: [] }))
+  await $.session.start({ cwd: '/p', surface: 'desktop', isInteractive: true } as never)
+  expect(seat).toEqual({ pane: 'placed', opens: 1 })
+  const join = (surface: 'desktop' | 'mobile' = 'desktop') => $.session.attach({ surface, clientId: 'laptop-2' })
+
+  // Open, or waiting for the engine to seat it: left alone, so that it does not come before other tabs.
+  expect(await join()).toEqual({ clientId: 'laptop-2' })
+  seat.pane = 'waiting'
+  await join()
+  expect(seat.opens).toBe(1)
+
+  // The engine dropped it, which raises no `ui.close` here.
+  seat.pane = undefined
+  await join('mobile')
+  expect(seat.pane).toBeUndefined()
+  await join()
+  expect(seat).toEqual({ pane: 'placed', opens: 2 })
+
+  const toggle = () => $.command.run({ command: 'agents-info', args: '' } as never)
+  await toggle()
+  await join()
+  expect(seat).toEqual({ pane: undefined, opens: 2 })
+  // Opened again by the person, it counts as open once more.
+  await toggle()
+  seat.pane = undefined
+  await join()
+  expect(seat).toEqual({ pane: 'placed', opens: 4 })
 })
 
 test('hitting 100% in steps never pants: the car, then the win', async ($, on) => {

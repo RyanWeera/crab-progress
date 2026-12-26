@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.15.1
+
+- Fixed: `/clear` turned the mascot back into the crab, and its banner did not show.
+- Fixed: `/agents-info` closed a panel that was behind another tab. It now brings it to the front.
+- Fixed: `/filetree` with a path that is no folder said that it worked and showed an empty tree. It now says that there is no folder and keeps the tree.
+
+## 0.15.0
+
+- New: while agents run and no view shows the Agents panel, the bar in the desktop app and in VS Code has a line "2 agents running · Show" that opens it. This is also the way back on a second computer that follows the session over Remote Control, after the panel was closed on the first.
+- A panel that got lost comes back when a second computer joins. One that you closed stays closed.
+- Fixed: `/agents-info` closed a panel that was open but waited unseen (a narrow terminal, or no app with a place for it). It now shows it.
+
 ## 0.14.1
 
 - Changed: the cost header of the Agents panel shows the **Runtime** where **Other** was. What other companies' models cost is still in the total, and the small line under the amounts names it.

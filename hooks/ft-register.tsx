@@ -1122,11 +1122,12 @@ export const register: Register = (on, options) => {
     const terminal = await $.session.surfaces().then(s => s.includes('terminal'), () => true)
     if (terminal && !e.presentation.isFullscreen) return { text: 'filetree shows in the sidebar, which needs the fullscreen layout. Run /tui fullscreen, then /filetree.' }
     if (terminal && e.presentation.columns < 110) return { text: 'filetree shows in the sidebar, which needs a terminal at least 110 columns wide. Widen it, then run /filetree.' }
-    noDock = false
     const arg = (e.args ?? '').trim()
     const cwd = await cwdOf($)
-    follow = !arg
     const root = arg ? resolve(cwd, arg, home) : cwd
+    if (arg && (await $.fs.stat(root).catch(() => null))?.kind !== 'dir') return { text: `No folder at ${shortPath(root)}.` }
+    noDock = false
+    follow = !arg
     await reset($, root, true)
     return { text: `File tree on ${shortPath(root)}${follow ? ' (follows the cwd)' : ''}.` }
   })
