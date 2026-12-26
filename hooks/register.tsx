@@ -17,6 +17,7 @@ import {
   compactSvg,
   taskOutfit,
   ctxBar,
+  fmtTime,
   gridSvg,
   gridTiles,
   headerHeight,
@@ -835,6 +836,7 @@ export const register: Register = (on, options) => {
           {companyCosts(t).map(c => (
             <Text key={`cost-${c.label}`} color={c.tone[1]}>{`${c.label} ${c.value}`}</Text>
           ))}
+          <Text key="cost-runtime">{`Runtime ${fmtTime(t.time)}`}</Text>
           <Text key="cost-total" bold>{`Total ${totalCost(t)}`}</Text>
           {t.unpriced > 0 && <Text key="cost-note" dimColor>{unpricedNote(t)}</Text>}
         </Box>

@@ -900,17 +900,19 @@ test('the header, the small picture and the text show each company, and the sum 
   const t = totals(list, T0)
   expect(summaryOf(t)).toMatch(/^Anthropic \$1\.00, Google \$2\.00, OpenAI \$3\.00, Total \u2248\$6\.00, /)
   const more = totals([...list, { ...parsed({ costUsd: 0.002 }), id: 'ext:o' }, priced('codex', 'gpt-reserve'), priced('gemini', 'gemini-9')], T0)
-  expect(summaryOf(more)).toContain('OpenAI $3.00, Other <$0.01, Total \u2248$6.00 + 2 without a price, ')
+  expect(summaryOf(more)).toContain('OpenAI $3.00, Total \u2248$6.00 + 2 without a price, Runtime ')
+  expect(summaryOf(more)).toContain('incl. <$0.01 others')
   const none = totals([], T0)
-  expect(summaryOf(none)).toBe('Anthropic $0.00, Google $0.00, OpenAI $0.00, Total \u2248$0.00, 0 tokens, 0:00')
+  expect(summaryOf(none)).toBe('Anthropic $0.00, Google $0.00, OpenAI $0.00, Total \u2248$0.00, Runtime 0:00, 0 tokens')
   for (const width of [240, 480, 900]) {
     for (const drawn of [headerSvg(width, more), compactSvg(width, list, T0, more, 'claude')]) {
-      for (const s of ['Anthropic', '$1.00', 'Google', '$2.00', 'OpenAI', '$3.00', 'Other', '&lt;$0.01', 'Total', '\u2248$6.00', '+ 2 without a price', '0:00']) expect(drawn).toContain(s)
+      for (const s of ['Anthropic', '$1.00', 'Google', '$2.00', 'OpenAI', '$3.00', 'Runtime', 'Total', '\u2248$6.00', '+ 2 without a price', '0:00']) expect(drawn).toContain(s)
     }
+    expect(headerSvg(width, more)).toContain('incl. &lt;$0.01 others')
     expect(headerSvg(width, more)).toContain(`height="${headerHeight(width, more)}"`)
     expect(compactSvg(width, list, T0, more, 'claude')).toContain(`height="${compactHeight(width, more)}"`)
     expect(headerSvg(width, none).match(/\$0\.00</g)?.length).toBe(4)
-    expect(headerSvg(width, none)).not.toMatch(/Other|without a price/)
+    expect(headerSvg(width, none)).not.toMatch(/others|without a price/)
   }
 })
 
@@ -1000,7 +1002,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(await all()).toContain('Review the parser')
     expect(await all()).toContain('Write the tests')
     expect(await all()).not.toContain('half wri')
-    for (const s of ['Anthropic', 'Google', 'OpenAI', 'Other $0.12', 'Total \u2248$0.12', '+ 1 without a price']) expect(await all()).toContain(s)
+    for (const s of ['Anthropic', 'Google', 'OpenAI', 'Runtime', 'incl. $0.12 others', 'Total \u2248$0.12', '+ 1 without a price']) expect(await all()).toContain(s)
     if (surface === 'desktop') {
       const drawn = await seen()
       const whale = drawn.find(s => s.startsWith('Review the parser'))!

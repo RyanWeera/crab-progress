@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.1
+
+- Changed: the cost header of the Agents panel shows the **Runtime** where **Other** was. What other companies' models cost is still in the total, and the small line under the amounts names it.
+
 ## 0.14.0
 
 - New: the top of the Agents panel shows the cost of Anthropic, Google and OpenAI models and the total, also when collapsed, in the terminal and in the text for screen readers. A cost counts for the maker of the model, not for the service that ran it; other makers appear as **Other** when they cost anything.

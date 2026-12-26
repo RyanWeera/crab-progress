@@ -123,16 +123,16 @@ export type Totals = ReturnType<typeof totals>
 // The total adds up the amounts as they are shown, in whole cents, so that a reader's sum agrees.
 const cents = (usd: number): number => Math.round(usd * 100)
 const dollars = (usd: number, shown: number): string => (usd > 0 && shown === 0 ? '<$0.01' : `$${(shown / 100).toFixed(2)}`)
-/** The cost of each company; the three big ones always, the rest only when there is any. */
+/** The cost of each of the three big companies; `usageText` names what the others add to the total. */
 export const companyCosts = (t: Totals): { label: string; tone: Tone; value: string }[] =>
-  COMPANIES.filter(c => c.id !== 'other' || t.by.other > 0).map(c => ({ label: c.label, tone: c.tone, value: dollars(t.by[c.id], cents(t.by[c.id])) }))
+  COMPANIES.filter(c => c.id !== 'other').map(c => ({ label: c.label, tone: c.tone, value: dollars(t.by[c.id], cents(t.by[c.id])) }))
 export const totalCost = (t: Totals): string => {
   const value = dollars(t.cost, Object.values(t.by).reduce((sum, usd) => sum + cents(usd), 0))
   return value.startsWith('<') ? value : APPROX + value
 }
 /** Says that the total is not complete. */
 export const unpricedNote = (t: Totals): string => (t.unpriced > 0 ? `+ ${t.unpriced} without a price` : '')
-export const usageText = (t: Totals): string => `${fmtTokens(t.tokens)} tokens ${DOT} ${fmtTime(t.time)}`
+export const usageText = (t: Totals): string => `${fmtTokens(t.tokens)} tokens${t.by.other > 0 ? ` ${DOT} incl. ${dollars(t.by.other, cents(t.by.other))} others` : ''}`
 
 // --- who manages whom ------------------------------------------------------
 
@@ -216,7 +216,7 @@ const statsOf = ({ run: a, childCount, treeCost, treeUnpriced }: TreeRow, at: nu
   `ctx ${ctxOf(a)}% ${DOT} ${isNarrow && childCount > 0 ? '' : `${fmtTokens(a.contextTokens)} ${DOT} `}${a.isUnpriced && a.costUsd === 0 ? 'no price' : APPROX + fmtCost(a.costUsd)}${childCount > 0 ? ` (${APPROX}${fmtCost(treeCost)} total${treeUnpriced ? ` + ${treeUnpriced} unpriced` : ''})` : ''} ${DOT} ${fmtTime(elapsed(a, at))}`
 
 export const summaryOf = (t: Totals): string =>
-  `${companyCosts(t).map(c => `${c.label} ${c.value}`).join(', ')}, Total ${[totalCost(t), unpricedNote(t)].filter(Boolean).join(' ')}, ${fmtTokens(t.tokens)} tokens, ${fmtTime(t.time)}`
+  `${companyCosts(t).map(c => `${c.label} ${c.value}`).join(', ')}, Total ${[totalCost(t), unpricedNote(t)].filter(Boolean).join(' ')}, Runtime ${fmtTime(t.time)}, ${usageText(t)}`
 
 // --- roles -----------------------------------------------------------------
 
@@ -286,32 +286,33 @@ const label = (cls: string, x: number, y: number, size: number, s: string, more 
   s && `<text class="${cls}" x="${x}" y="${y}" font-family="${FONT}" font-size="${size}" font-variant-numeric="tabular-nums" ${more}>${xml(s)}</text>`
 const END = 'text-anchor="end"'
 
-/** The header sets the costs side by side, or one under the other in a narrow pane. */
+/** The header sets the costs and the runtime side by side, or one under the other in a narrow pane. */
 const COST_W = 92
 const LIST_LINE = 18
-const isListed = (W: number, t: Totals): boolean => W < (companyCosts(t).length + 1) * COST_W + 12
-export const headerHeight = (W: number, t: Totals): number => (isListed(W, t) ? (companyCosts(t).length + 1) * LIST_LINE + 37 : 66)
+const headerCells = (t: Totals): { label: string; tone?: Tone; value: string }[] => [...companyCosts(t), { label: 'Runtime', value: fmtTime(t.time) }]
+const isListed = (W: number, t: Totals): boolean => W < (headerCells(t).length + 1) * COST_W + 12
+export const headerHeight = (W: number, t: Totals): number => (isListed(W, t) ? (headerCells(t).length + 1) * LIST_LINE + 37 : 66)
 export const headerSvg = (W: number, t: Totals): string => {
   const H = headerHeight(W, t)
-  const costs = companyCosts(t)
+  const costs = headerCells(t)
   const note = unpricedNote(t)
   const right = W - 11
   const isList = isListed(W, t)
   const colW = (W - 12) / (costs.length + 1)
-  const dot = (i: number, x: number, y: number): string => `<circle class="c${i}-f" cx="${x}" cy="${y}" r="3.5"/>`
-  const cost = ({ label: name, value }: { label: string; value: string }, i: number): string => {
+  const dot = (i: number, x: number, y: number): string => (costs[i]!.tone ? `<circle class="c${i}-f" cx="${x}" cy="${y}" r="3.5"/>` : '')
+  const cost = ({ label: name, tone, value }: { label: string; tone?: Tone; value: string }, i: number): string => {
     const y = 17 + i * LIST_LINE
     const x = 11 + i * colW
     return isList
-      ? `${dot(i, 14.5, y - 4)}${label('s', 24, y, 12, name)}${label('t', right, y, 13, value, `${END} font-weight="600"`)}`
-      : `${dot(i, x + 3.5, 13)}${label('s', x + 12, 17, 11, name)}${label('t', x, 36, 15, value, 'font-weight="600"')}`
+      ? `${dot(i, 14.5, y - 4)}${label('s', tone ? 24 : 11, y, 12, name)}${label('t', right, y, 13, value, `${END} font-weight="600"`)}`
+      : `${dot(i, x + 3.5, 13)}${label('s', tone ? x + 12 : x, 17, 11, name)}${label('t', x, 36, 15, value, 'font-weight="600"')}`
   }
   const totalY = 21 + costs.length * LIST_LINE
   const totalX = 11 + costs.length * colW
   const total = isList
     ? `<path class="cn" d="M11 ${totalY - 15.5}H${right}"/>${label('t', 11, totalY, 13, 'Total', 'font-weight="600"')}${label('s', 46, totalY, 10.5, note)}${label('t', right, totalY, 14, totalCost(t), `${END} font-weight="700"`)}`
     : `<path class="cn" d="M${totalX - 9} 8V39"/>${label('t', totalX, 17, 11, 'Total', 'font-weight="600"')}${label('t', totalX, 36, 15, totalCost(t), 'font-weight="700"')}${totalX + textWidth(note, 10.5) <= right ? label('s', totalX, H - 13, 10.5, note) : label('s', right, H - 13, 10.5, note, END)}`
-  const css = `<style>${costs.map((c, i) => toneCss(`c${i}`, c.tone)).join('')}</style>`
+  const css = `<style>${costs.map((c, i) => (c.tone ? toneCss(`c${i}`, c.tone) : '')).join('')}</style>`
   return svg(W, H, css, `<rect class="tile" x="0.5" y="0.5" width="${W - 1}" height="${H - 5}" rx="8"/>${costs.map(cost).join('')}${total}${label('s', 11, H - 13, 11, usageText(t))}`)
 }
 
@@ -565,7 +566,7 @@ const COST_LINE = 16
 const costFlow = (W: number, t: Totals): { label: string; value: string; note: string; x: number; line: number }[] => {
   let x = 0
   let line = 0
-  return [...companyCosts(t).map(c => ({ ...c, note: '' })), { label: 'Total', value: totalCost(t), note: unpricedNote(t) }].map(c => {
+  return [...headerCells(t).map(c => ({ ...c, note: '' })), { label: 'Total', value: totalCost(t), note: unpricedNote(t) }].map(c => {
     const w = 11 + textWidth(`${c.label} ${c.value} ${c.note}`, 11)
     if (x > 0 && x + w > W) {
       x = 0
@@ -604,15 +605,15 @@ export const compactSvg = (W: number, list: AgentRun[], at: number, t: Totals, c
   const more = ordered.length - shown
   const costs = costFlow(W, t).map((c, i) => {
     const y = 40 + c.line * COST_LINE + 12
-    const isTotal = c.label === 'Total'
-    return `${isTotal ? '' : `<circle class="c${i}-f" cx="${c.x + 3.5}" cy="${y - 4}" r="3.5"/>`}<text class="s" x="${c.x + (isTotal ? 0 : 11)}" y="${y}" font-family="${FONT}" font-size="11">${c.label} <tspan class="t" font-weight="600">${xml(c.value)}</tspan> ${c.note}</text>`
+    const hasNoDot = c.label === 'Total' || c.label === 'Runtime'
+    return `${hasNoDot ? '' : `<circle class="c${i}-f" cx="${c.x + 3.5}" cy="${y - 4}" r="3.5"/>`}<text class="s" x="${c.x + (hasNoDot ? 0 : 11)}" y="${y}" font-family="${FONT}" font-size="11">${c.label} <tspan class="t" font-weight="600">${xml(c.value)}</tspan> ${c.note}</text>`
   })
   return svg(
     W,
     compactHeight(W, t),
     `<style>${companyCosts(t).map((c, i) => toneCss(`c${i}`, c.tone)).join('')}</style>${mascotCss(at, character)}${ordered.some(a => a.vendor) ? vendorCss(at) : ''}`,
     `${body}${more ? label('s', shown * COMPACT_STEP + 4, 26, 12, `+${more}`) : ''}
-${label('s', W, 26, 12, `${fmtTokens(t.tokens)} ${DOT} ${fmtTime(t.time)}`, END)}${costs.join('')}`,
+${label('s', W, 26, 12, fmtTokens(t.tokens), END)}${costs.join('')}`,
   )
 }
 
