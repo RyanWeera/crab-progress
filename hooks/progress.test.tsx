@@ -3,9 +3,12 @@ import { expect, mock, test } from 'claude-code/testing'
 import { CHARACTERS, ITEM_COLOR, crabCss, crabSvg } from './crab'
 import { digSvg } from './dig'
 import { IDLE_LOOP_MS, IDLE_SCRIPT, MOVING, autoRatio, isCacheCold, isIcedNow, pickOutfit, roamAt, winPose } from './classify'
-import { agentSvg, compactSvg, mainOf, mainSvg, outfitFor, roleName, totals, treeRows } from './agents'
+import { agentLine, agentSvg, compactHeight, compactSvg, headerHeight, headerSvg, mainOf, mainSvg, outfitFor, roleName, summaryOf, totals, treeRows } from './agents'
+import { costOf, makerOf } from './prices'
+import { claimCall, companyOf, mergeRuns, parseRun, rowOf, startsRun, vendorOf, vendorSvg } from './vendors'
 import { NO_PYTHON_REASON, checkpointPathFrom, dashboardFailed, freshHandoff, handoffFromMessages, isStubCheckpoint, prepareHandoff, type HandoffPort, type Msg } from './to/src/actions.ts'
 import { NOT_FOUND, findTokenOptimizerRoot, gather, resetLauncher, type DataIo } from './to/hooks/data.ts'
+import { nextUsage } from './usage-file'
 import type { AgentRun, Sess } from '../types'
 
 const BAND = { component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false, maxRows: 4, bodyColumns: 100 } as never } as const
@@ -719,3 +722,315 @@ test("Start fresh uses Token Optimizer's checkpoint and lean resume, and falls b
   expect(await freshHandoff(null, async () => null, input)).toEqual({ ok: false, reason: 'the conversation could not be read' })
   expect(await freshHandoff(ok({ capture: 'x' }).port, async () => null, input)).toEqual({ ok: false, reason: 'the checkpoint could not be saved' })
 })
+
+// --- the 5-hour limit for programs outside the mod ---
+
+const five = (percentUsed: number, resetsAt = 20_000_000) => [{ kind: 'five_hour', percentUsed, resetsAt: new Date(resetsAt).toISOString() }]
+
+test('the limit file changes only for news: not for the same value, a late answer, an older window or a missing figure', () => {
+  const at = 9_000_000
+  const has = (percent: number, resetsAt = 20_000_000) => JSON.stringify({ fiveHour: { percent, resetsAt }, at: at - 1 })
+  expect(nextUsage(null, five(91.5), at)).toBe('{"fiveHour":{"percent":91.5,"resetsAt":20000000},"at":9000000}')
+  for (const bad of ['', '{"fiveHour":{"per', 'null', '{"fiveHour":{"percent":"91"}}']) expect(nextUsage(bad, five(91), at)).toContain('"percent":91')
+  expect(nextUsage(has(91), five(91), at)).toBe(null)
+  expect(nextUsage(has(91), five(90), at)).toBe(null)
+  expect(nextUsage(has(91), five(92), at)).toContain('"percent":92')
+  // A much lower figure is real (another plan); so is a low one in a new window.
+  expect(nextUsage(has(91), five(20), at)).toContain('"percent":20')
+  expect(nextUsage(has(91), five(90, 38_000_000), at)).toContain('"percent":90')
+  expect(nextUsage(has(3, 38_000_000), five(99), at)).toBe(null)
+  expect(nextUsage(null, five(99, at - 1), at)).toBe(null)
+  expect(nextUsage(null, [{ kind: 'five_hour', percentUsed: 0 }], at)).toBe(null)
+  expect(nextUsage(null, [{ ...five(95)[0]!, kind: 'seven_day' }], at)).toBe(null)
+})
+
+test('a measured change of the limit is written once, with no session id', async ($, on) => {
+  mock.clock(on, { now: 9_000_000 })
+  mock.env(on, { LOCALAPPDATA: 'C:/Data' })
+  const writes: { path: string; text: string }[] = []
+  on('fs.read', () => {
+    const last = writes[writes.length - 1]
+    if (!last) throw new Error('ENOENT')
+    return { value: last.text } as never
+  })
+  on('fs.write', (_, e) => {
+    writes.push({ path: e.path.replace(/\\/g, '/'), text: e.text })
+    return { value: undefined } as never
+  })
+  on('session.measure', (_, e) => ({ changed: e.changed }) as never)
+  const measure = (percent: number, changed: string[]) => $.session.measure({ context: { window: 1 }, rateLimits: five(percent), changed } as never)
+  await measure(90, ['context'])
+  expect(writes).toEqual([])
+  await measure(90, ['context', 'rateLimits'])
+  await measure(90, ['rateLimits'])
+  await measure(92, ['rateLimits'])
+  expect(writes).toEqual([90, 92].map(percent => ({ path: 'C:/Data/ai-workers/claude-usage.json', text: `{"fiveHour":{"percent":${percent},"resetsAt":20000000},"at":9000000}` })))
+})
+
+// --- external agents (ai-workers) ---
+
+const T0 = 9_000_000
+const runFile = (p: Record<string, unknown> = {}): string =>
+  JSON.stringify({
+    id: 'r1', session: 'sess-1', provider: 'deepseek', model: 'deepseek-reasoner-v4', task: 'Review the parser', mode: 'ask', status: 'running',
+    startedAt: T0, updatedAt: T0, endedAt: null, tokensIn: 40_000, tokensOut: 2_000, costUsd: 0.12, steps: 7, note: 'reading parse.ts', pid: 1, exit: null, ...p,
+  })
+const parsed = (p: Record<string, unknown> = {}, at = T0): AgentRun => rowOf(parseRun('r1', runFile(p), at)!, at)
+const card = (a: AgentRun, width = 760, at = T0, character: (typeof CHARACTERS)[number] = 'claude'): string => agentSvg(width, treeRows([a])[0]!, at, character, 20)
+
+test('each vendor has its own creature, colour, dashed border and badge at every size, whatever the mascot', () => {
+  const looks = new Set<string>()
+  for (const [provider, creature, label] of [['codex', 'codex', 'Codex'], ['deepseek', 'deepseek', 'DeepSeek'], ['antigravity', 'antigravity', 'Antigravity'], ['local', 'local', 'Local'], ['mistral', 'other', 'Mistral'], ['constructor', 'other', 'Constructor']]) {
+    const lead = agent({ id: 'lead' })
+    for (const width of [300, 760]) {
+      for (const [status, cls] of [['running', 'v-run'], ['done', 'v-done'], ['failed', 'v-fail']]) {
+        const a = parsed({ provider, status })
+        const drawn = card(a, width)
+        expect(drawn).toContain(`class="v-${creature} ${cls}"`)
+        expect(drawn).toContain('stroke-dasharray')
+        expect(drawn).toContain(`>${label}<`)
+        expect(drawn).toContain('deepseek-reasoner-v4')
+        expect(card(a, width, T0, 'chibi')).toBe(drawn)
+        const nested = treeRows([lead, { ...a, parentId: 'lead' }])[1]!
+        expect(agentSvg(width, nested, T0, 'claude', 20)).toContain(`class="v-${creature} ${cls}"`)
+        for (const c of ['claude', 'chibi'] as const) expect(compactSvg(width, [lead, a], T0, totals([lead, a], T0), c)).toContain(`class="v-${creature} ${cls}"`)
+      }
+    }
+    looks.add(vendorSvg(vendorOf(provider!), 'running', 0, 0, 30))
+  }
+  expect(looks.size).toBe(5)
+  // Claude's own agents keep their look.
+  expect(card(agent({}))).not.toMatch(/stroke-dasharray|class="v-/)
+  expect(agentLine(treeRows([agent({})])[0]!, T0).mark).toBe(undefined)
+})
+
+test('a malformed run file is ignored, and what a valid one says is bounded and escaped', () => {
+  const bad = ['', '{"id":', 'null', '[]', '7', runFile({ provider: 5 }), runFile({ provider: ' ' }), runFile({ status: 'paused' }), runFile({ startedAt: '1' }), runFile({ updatedAt: null })]
+  for (const json of bad) expect(parseRun('r1', json, T0)).toBe(null)
+  const wild = parsed({ task: `<script>&"\u001b[31m\u202e${'x'.repeat(5_000)}`, model: '<b>'.repeat(200), note: '</text><image href="http://x"/>', provider: '<i>"&', mode: '<u>', tokensIn: -5, tokensOut: 'many', steps: 1e300, startedAt: T0 + 1e9 })
+  expect(wild.description.length).toBe(300)
+  expect(wild.model.length).toBe(60)
+  expect(wild).toMatchObject({ tokens: 0, steps: 1e6, startedAt: T0 })
+  for (const width of [240, 300, 560, 900]) {
+    const drawn = card(wild, width) + agentSvg(width, treeRows([agent({ id: 'lead' }), { ...wild, parentId: 'lead' }])[1]!, T0, 'claude', 20)
+    expect(drawn).not.toMatch(/<(script|b|i|u|image)\b/)
+    expect(drawn).not.toMatch(/[\u001b\u202e]/)
+  }
+  expect(card(wild, 760)).toContain('&lt;script&gt;')
+})
+
+test('no price without a cost: not on the card, not in the text rows, not in the total', () => {
+  const free = parsed({ provider: 'codex', model: 'gpt-reserve', costUsd: null })
+  expect(card(free)).toContain('gpt-reserve')
+  expect(card(free)).not.toContain('$')
+  expect(agentLine(treeRows([free])[0]!, T0).stats).toBe('7 steps \u00b7 42k tokens \u00b7 0:00')
+  expect(card(parsed({}))).toContain('$0.12')
+  expect(card(parsed({ costUsd: 0.002 }))).toContain('&lt;$0.01')
+  const list = [agent({ costUsd: 1, tokens: 8_000, startedAt: T0 - 5_000, status: 'done', endedAt: T0 - 4_000 }), free, { ...parsed({}), id: 'ext:r2' }]
+  expect(totals(list, T0)).toEqual({ cost: 1.12, by: { anthropic: 1, google: 0, openai: 0, other: 0.12 }, unpriced: 1, tokens: 92_000, time: 5_000 })
+})
+
+/** Rounded to a billionth of a dollar, as sums of floats differ in the last digit. */
+const nano = (usd: number | null): number => Math.round((usd ?? NaN) * 1e9)
+const priced = (provider: string, model: string, p: Record<string, unknown> = {}): AgentRun =>
+  parsed({ provider, model, status: 'done', costUsd: null, tokensIn: 1_000_000, tokensOut: 100_000, ...p })
+
+test('a run costs the official price of its model, and cached input costs less', () => {
+  // [provider, model, 1M input + 100k output, the same with 800k of the input cached], summed by hand
+  const cases: [string, string, number, number][] = [
+    ['antigravity', 'claude-opus-5-5-high', 4 + 2, 0.8 + 0.16 + 2],
+    ['antigravity', 'claude-sonnet-5-5-low', 2 + 1, 0.4 + 0.08 + 1],
+    ['antigravity', 'gemini-4-neon-xhigh', 3 + 1.5, 0.6 + 0.12 + 1.5],
+    ['antigravity', 'gemini-4-carbon-medium', 4 + 2, 0.8 + 0.16 + 2],
+    ['antigravity', 'gemini-helium-xhigh', 1.5 + 0.75, 0.3 + 0.06 + 0.75],
+    ['codex', 'gpt-6-luna', 0.1 + 0.05, 0.02 + 0.008 + 0.05],
+    ['codex', 'gpt-5.6-luna', 0.2 + 0.12, 0.04 + 0.016 + 0.12],
+    ['openrouter', 'openai/gpt-6.2-sol', 2 + 1, 0.4 + 0.08 + 1],
+  ]
+  for (const [provider, model, full, cached] of cases) {
+    // An older run file has no `tokensCached`.
+    expect(nano(priced(provider, model).costUsd)).toBe(nano(full))
+    expect(nano(priced(provider, model, { tokensCached: 800_000 }).costUsd)).toBe(nano(cached))
+    expect(priced(provider, model).isUnpriced).toBe(undefined)
+  }
+  expect(card(priced('antigravity', 'gemini-4-neon-xhigh'))).toContain('$4.50')
+  // Never more cached than there was input, whatever the file says.
+  expect(nano(priced('codex', 'gpt-6-luna', { tokensCached: 9e9 }).costUsd)).toBe(nano(0.01 + 0.05))
+  expect(nano(priced('codex', 'gpt-6-luna', { tokensCached: 'all' }).costUsd)).toBe(nano(0.15))
+  // A real charge wins, also one of nothing; a model on this PC is free whatever its name.
+  expect(priced('openrouter', 'openai/gpt-6.2-sol', { costUsd: 0.5 }).costUsd).toBe(0.5)
+  expect(priced('openrouter', 'openai/gpt-6.2-sol', { costUsd: 0 }).costUsd).toBe(0)
+  expect(priced('local', 'claude-opus-5-5')).toMatchObject({ costUsd: 0, isUnpriced: undefined })
+  expect(priced('local', 'wan2.2', { mode: 'video', tokensIn: 0, tokensOut: 0 })).toMatchObject({ costUsd: 0, isUnpriced: undefined })
+  // Gemini Flash costs twice as much from 2027.
+  const day = Date.UTC(2027, 0, 1)
+  for (const [at, usd] of [[day - 1, 0.75 + 0.375], [day, 1.5 + 0.75]] as const) {
+    expect(nano(parsed({ provider: 'gemini', model: 'gemini-3.8-flash', status: 'done', costUsd: null, tokensIn: 1_000_000, tokensOut: 100_000, startedAt: at, updatedAt: at }, at).costUsd)).toBe(nano(usd))
+  }
+})
+
+test('Claude versions have their own prices, and an unknown model has none', () => {
+  const usage = { input_tokens: 1_000_000, output_tokens: 0, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 1_000_000 }
+  const cases: [string, number][] = [
+    ['claude-fable-5-2', 8 + 0.2 + 16], ['claude-fable-5-1', 10 + 0.25 + 20], ['claude-fable-5', 10 + 1 + 20],
+    ['claude-opus-5-6[1m]', 4 + 0.2 + 8], ['claude-opus-5-20260801', 5 + 0.5 + 10], ['claude-opus-4-5-20251101', 5 + 0.5 + 10], ['us.anthropic.claude-opus-4-1-20250805-v1:0', 15 + 1.5 + 30],
+    ['claude-sonnet-5-6', 2 + 0.1 + 4], ['claude-sonnet-5', 2 + 0.2 + 4], ['anthropic/claude-sonnet-4.6', 3 + 0.3 + 6],
+    ['claude-haiku-5-5', 0.1 + 0.01 + 0.2], ['claude-haiku-4-5-20251001', 1 + 0.1 + 2],
+  ]
+  for (const [model, usd] of cases) expect(nano(costOf(model, usage, false))).toBe(nano(usd))
+  expect(nano(costOf('claude-haiku-5-5', usage, true))).toBe(nano(0.5 + 0.05 + 1))
+  for (const model of ['claude-opus-7', 'claude-opus-5-7', 'gpt-6-luna-pro', 'gpt-oss-120b', 'gemini-pro-orchestrator', 'gemini-3.1-flash-lite-image', 'x-ai/grok-5', 'someone/gpt-6-luna', 'constructor/gpt-6-luna', '']) expect(costOf(model, usage, false)).toBe(null)
+})
+
+test('a cost counts for the maker of the model, not for the service that ran it', () => {
+  const makers: [string, string, string][] = [
+    ['antigravity', 'claude-opus-5-5-high', 'anthropic'], ['openrouter', 'anthropic/claude-opus-5.5', 'anthropic'],
+    ['antigravity', 'gemini-4-carbon-low', 'google'], ['gemini', 'models/gemini-3.8-flash', 'google'], ['openrouter', 'google/nano-banana', 'google'],
+    ['codex', 'gpt-6-luna', 'openai'], ['antigravity', 'gpt-oss-120b-medium', 'openai'], ['openrouter', 'openai/gpt-6-sol', 'openai'],
+    ['deepseek', 'deepseek-v4.1-flash', 'other'], ['openrouter', 'x-ai/grok-5', 'other'], ['openrouter', 'someone/gpt-6-luna', 'other'], ['local', 'gpt-oss:20b', 'other'],
+  ]
+  for (const [provider, model, company] of makers) expect(companyOf(priced(provider, model))).toBe(company)
+  expect(companyOf(agent({}))).toBe('anthropic')
+  expect(makerOf('gemini-3.1-pro-preview-high').name).toBe('gemini-3.1-pro')
+})
+
+test('the header, the small picture and the text show each company, and the sum of what they show', () => {
+  // Three companies at 0.4 cents over a whole cent: the total adds the amounts as shown.
+  const list = [agent({ costUsd: 1.004 }), { ...priced('antigravity', 'gemini-4-neon'), costUsd: 2.004 }, { ...priced('codex', 'gpt-6-luna'), costUsd: 3.004 }]
+  const t = totals(list, T0)
+  expect(summaryOf(t)).toMatch(/^Anthropic \$1\.00, Google \$2\.00, OpenAI \$3\.00, Total \u2248\$6\.00, /)
+  const more = totals([...list, { ...parsed({ costUsd: 0.002 }), id: 'ext:o' }, priced('codex', 'gpt-reserve'), priced('gemini', 'gemini-9')], T0)
+  expect(summaryOf(more)).toContain('OpenAI $3.00, Total \u2248$6.00 + 2 without a price, Runtime ')
+  expect(summaryOf(more)).toContain('incl. <$0.01 others')
+  const none = totals([], T0)
+  expect(summaryOf(none)).toBe('Anthropic $0.00, Google $0.00, OpenAI $0.00, Total \u2248$0.00, Runtime 0:00, 0 tokens')
+  for (const width of [240, 480, 900]) {
+    for (const drawn of [headerSvg(width, more), compactSvg(width, list, T0, more, 'claude')]) {
+      for (const s of ['Anthropic', '$1.00', 'Google', '$2.00', 'OpenAI', '$3.00', 'Runtime', 'Total', '\u2248$6.00', '+ 2 without a price', '0:00']) expect(drawn).toContain(s)
+    }
+    expect(headerSvg(width, more)).toContain('incl. &lt;$0.01 others')
+    expect(headerSvg(width, more)).toContain(`height="${headerHeight(width, more)}"`)
+    expect(compactSvg(width, list, T0, more, 'claude')).toContain(`height="${compactHeight(width, more)}"`)
+    expect(headerSvg(width, none).match(/\$0\.00</g)?.length).toBe(4)
+    expect(headerSvg(width, none)).not.toMatch(/others|without a price/)
+  }
+})
+
+test('a run whose figures are missing has no price, and a parent says how many it holds', () => {
+  const unpriced = (p: Record<string, unknown>): boolean | undefined => parsed({ provider: 'codex', model: 'gpt-6-luna', costUsd: null, ...p }).isUnpriced
+  // The file does not hold what a picture cost.
+  expect(unpriced({ status: 'done', mode: 'image' })).toBe(true)
+  const empty = { tokensIn: 0, tokensOut: 0 }
+  expect(unpriced({ ...empty, status: 'done' })).toBe(true)
+  expect(unpriced({ ...empty, status: 'failed', steps: 1 })).toBe(true)
+  // Refused before it began, or not yet begun: nothing was spent.
+  expect(unpriced({ ...empty, status: 'failed', steps: 0, model: 'x' })).toBe(undefined)
+  expect(unpriced({ ...empty, status: 'running', steps: 0 })).toBe(undefined)
+  expect(unpriced({ status: 'done', costUsd: -1 })).toBe(undefined)
+
+  const list = [agent({ id: 'lead', costUsd: 1 }), { ...priced('antigravity', 'gemini-4-neon'), parentId: 'lead' }, { ...priced('codex', 'gpt-reserve'), id: 'ext:r2', parentId: 'lead' }]
+  const lead = treeRows(list)[0]!
+  expect(lead).toMatchObject({ treeCost: 5.5, treeUnpriced: 1 })
+  expect(agentLine(lead, T0).stats).toContain('\u2248$1.00 (\u2248$5.50 total + 1 unpriced)')
+  expect(agentSvg(312, lead, T0, 'claude', 14)).toContain('(\u2248$5.50 total + 1 unpriced)')
+})
+
+test('a run goes under the call that started it, also when one command starts several runs', () => {
+  const calls = [{ agentId: 'a', at: 10_000 }, { agentId: undefined, at: 10_100 }, { agentId: 'b', at: 20_000 }]
+  const owner = (startedAt: number) => claimCall(calls, startedAt)
+  expect(owner(9_000)).toBe(undefined)
+  // Two calls at almost the same time get one run each.
+  expect(owner(10_200)?.at).toBe(10_100)
+  expect(owner(10_300)?.agentId).toBe('a')
+  // The command of b starts two runs, the second one much later.
+  expect(owner(20_100)?.agentId).toBe('b')
+  expect(owner(40_000)?.agentId).toBe('b')
+  for (const c of ['ai-workers.exe ask codex/m --task "x"', 'W="C:/x/ai-workers.exe"; $W code codex/m --dir .', '"C:/a b/ai-workers.exe" ask "deepseek/m"', 'ai-workers image local/z-image --task "x"', 'ai-workers video local/wan2.2']) expect(startsRun(c)).toBe(true)
+  for (const c of ['ai-workers list', 'ai-workers room', 'cd Projects/ai-workers && cargo test', 'grep code src/x.ts', 'ls']) expect(startsRun(c)).toBe(false)
+})
+
+test('over the row limit, finished rows go before running ones', () => {
+  const runs = [1, 2, 3].map(i => ({ run: parseRun(`r${i}`, runFile({ status: 'done', endedAt: T0 }), T0)! }))
+  const list = mergeRuns([agent({ id: 'busy' }), agent({ id: 'old', status: 'done' })], runs, T0, 3)
+  expect(list.map(a => a.id)).toEqual(['busy', 'ext:r2', 'ext:r3'])
+})
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`${surface}: run files become rows under the agent that started them, and a dead one shows as failed`, async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    mock.store(on)
+    mock.env(on, { LOCALAPPDATA: 'C:/Data' })
+    const dir = 'C:/Data/ai-workers/runs/sess-1'
+    const files: Record<string, string> = {}
+    const reads: string[] = []
+    on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
+    on('command.register', () => ({ value: undefined }) as never)
+    on('tool.register', () => ({ value: undefined }) as never)
+    on('session.id', () => ({ value: 'sess-1' }))
+    on('session.cwd', () => ({ value: '/p' }) as never)
+    on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+    on('process.run', () => ({ value: { stdout: '', stderr: '', exitCode: 1 } }) as never)
+    on('fs.list', (_, e) => {
+      if (e.path.replace(/\\/g, '/') !== dir) return { value: [] }
+      const names = Object.keys(files)
+      if (names.length === 0) throw new Error('ENOENT')
+      return { value: names.map(name => ({ name, kind: 'file', size: files[name]!.length, mtimeMs: files[name]!.length, isLink: false })) } as never
+    })
+    on('fs.read', (_, e) => {
+      const name = e.path.slice(dir.length + 1)
+      reads.push(name)
+      if (!files[name]) throw new Error('ENOENT')
+      return { value: files[name] } as never
+    })
+    on('tool.call', () => ({ result: 'ok' }) as never)
+    on('agent.spawn', (_, e) => ({ model: 'claude-opus-5-5', agentId: e.description }) as never)
+
+    await $.session.start({ cwd: '/p', surface, isInteractive: true } as never)
+    await $.agent.spawn({ prompt: 'go', description: 'lead', subagentType: 'task-orchestrator' } as never)
+    await $.tool.call({ tool: 'PowerShell', command: 'ai-workers ask deepseek/m', agentId: 'lead' } as never)
+    await clock.advance(1_000)
+    files['r1.json'] = runFile({ startedAt: T0 + 500, updatedAt: T0 + 900 })
+    files['r2.json'] = runFile({ provider: 'codex', task: 'Write the tests', status: 'done', startedAt: T0 + 800, updatedAt: T0 + 900, endedAt: T0 + 900, costUsd: null })
+    files['r3.json'] = '{"provider": "codex", "task": "half wri'
+    await clock.advance(2_000)
+
+    const props = { title: '', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } as never
+    const ui = await $.ui.mount({ plugin: 'crab-progress', surface, component: 'Pane', requestId: 'crab-agents', props })
+    const seen = async (): Promise<string[]> =>
+      surface === 'desktop' ? (await ui.findAll({ type: 'Svg' })).map(n => `${n.props.alt} ${n.props.source}`) : (await ui.findAll({ type: 'Text' })).map(n => String(n.text))
+    const all = async (): Promise<string> => (await seen()).join('\n')
+    expect(await all()).toContain('Review the parser')
+    expect(await all()).toContain('Write the tests')
+    expect(await all()).not.toContain('half wri')
+    for (const s of ['Anthropic', 'Google', 'OpenAI', 'Runtime', 'incl. $0.12 others', 'Total \u2248$0.12', '+ 1 without a price']) expect(await all()).toContain(s)
+    if (surface === 'desktop') {
+      const drawn = await seen()
+      const whale = drawn.find(s => s.startsWith('Review the parser'))!
+      expect(whale).toContain('v-deepseek v-run')
+      expect(whale).toContain('reading parse.ts')
+      expect(whale.startsWith('Review the parser: DeepSeek, deepseek-reasoner-v4, running')).toBe(true)
+      expect(drawn.find(s => s.startsWith('lead'))).toContain('Leading 2 subagents')
+    } else {
+      expect(await all()).toContain('  \u251c \n\u25c6 \nReview the parser')
+      expect(await all()).toContain('  \u2514 \n\u25c6 \nWrite the tests')
+      expect(await all()).toMatch(/DeepSeek \u00b7 running \u00b7 deepseek-reasoner-v4/)
+    }
+    // Finished and unchanged files are read once.
+    await clock.advance(3_000)
+    expect(reads.filter(n => n === 'r2.json').length).toBe(1)
+    expect(reads.filter(n => n === 'r1.json').length).toBe(1)
+
+    // No heartbeat for 30 s: failed. A heartbeat brings it back, still under the same agent.
+    await $.tool.call({ tool: 'Read', file_path: '/p/x' } as never)
+    await clock.advance(32_000)
+    expect(await all()).toContain('stopped responding')
+    files['r1.json'] = runFile({ startedAt: T0 + 500, updatedAt: T0 + 38_000, note: 'back at work again' })
+    await clock.advance(1_000)
+    expect(await all()).toContain('back at work again')
+    expect(await all()).not.toContain('stopped responding')
+    await ui.press({ key: 'fold-lead' })
+    expect(await all()).not.toContain('Review the parser')
+    expect(await all()).not.toContain('Write the tests')
+    await ui.unmount()
+  })
+}

@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
 import type { AgentRun, Bar, Character, Fx, Outfit, Panel, Run, Sess } from '../types'
 import { DIG_H, DIG_W, digSvg } from './dig'
@@ -9,32 +9,41 @@ import type { Dest } from './crab'
 import { BAR_H, BAR_Y, CHARACTERS, CRAB_H, CRAB_W, ITEM_COLOR, ITEM_DEST, PX, ROW_H, WIN, codeWindow, crabCss, crabSvg } from './crab'
 import { CHANGE_MS, MOVING, autoRatio, isIcedNow, isLong, pickOutfit, roamAt, winPose } from './classify'
 import {
-  HEADER_H,
   LINE_H,
   agentLine,
   agentSvg,
+  companyCosts,
+  compactHeight,
   compactSvg,
-  costOf,
   taskOutfit,
   ctxBar,
+  fmtTime,
   gridSvg,
   gridTiles,
+  headerHeight,
   headerSvg,
   indentOf,
   mainHeight,
   mainLine,
   mainOf,
   mainSvg,
-  modelName,
+  modelOf,
   roleName,
   rowHeight,
   sameTask,
   summaryOf,
+  totalCost,
   totals,
   treeRows,
+  unpricedNote,
+  usageText,
   windowOf,
 } from './agents'
 import type { Line, TreeRow } from './agents'
+import { type ExternalRun, RUN_FILE_MAX, type WorkerCall, claimCall, mergeRuns, parseRun, startsRun } from './vendors'
+import { type Usage, costOf } from './prices'
+import { cleanId } from './to/hooks/data'
+import { USAGE_FILE, nextUsage } from './usage-file'
 
 const BLANK: Sess = { busy: false, startedAt: 0, lastActive: 0, doneAt: 0, tools: 0, edits: 0, prompt: '', lastTool: '', end: '' }
 const FLAT: Bar = { from: 0, to: 0, at: 0, ref: 0, movedAt: 0, bigAt: 0 }
@@ -215,7 +224,73 @@ async function worldTick($: EngineInterface): Promise<void> {
   const at = await $.clock.now()
   if (at - worldAt < SLOW_MS && isQuiet(await read($, sess), at)) return
   worldAt = at
+  await readRuns($, at)
   await refresh($)
+}
+
+// Models of other companies (and local ones) that the `ai-workers` command runs. It keeps one file
+// for each run; an unchanged file, or that of a finished run, is not read again.
+type RunFile = { mtimeMs: number; size: number; run: ExternalRun | null; parentId?: string; isSettled: boolean }
+const runFiles = new Map<string, RunFile>()
+const workerCalls: WorkerCall[] = []
+const MAX_CALLS = 50
+let isReadingRuns = false
+
+async function readRuns($: EngineInterface, at: number): Promise<void> {
+  if (isReadingRuns) return
+  isReadingRuns = true
+  try {
+    const base = await $.env.get('LOCALAPPDATA')
+    if (!base) return
+    const dir = `${base}/ai-workers/runs/${cleanId(await $.session.id())}`
+    const entries = (await $.fs.list(dir)).filter(f => f.kind === 'file' && !f.isLink && f.name.endsWith('.json') && f.size <= RUN_FILE_MAX)
+    const newest = [...entries].sort((x, y) => y.mtimeMs - x.mtimeMs).slice(0, MAX_AGENTS)
+    const fresh: RunFile[] = []
+    const open: RunFile[] = []
+    for (const { name, mtimeMs, size } of newest) {
+      const path = `${dir}/${name}`
+      let file = runFiles.get(path)
+      if (file?.isSettled) continue
+      if (!file || file.mtimeMs !== mtimeMs || file.size !== size) {
+        const json = await $.fs.read(path).catch(() => null)
+        if (json === null) continue // tried again on the next tick
+        const run = parseRun(name.slice(0, -5), json, at)
+        if (run && !file?.run) fresh.push((file = { mtimeMs, size, run, isSettled: false }))
+        else file = { mtimeMs, size, run: run ?? file?.run ?? null, parentId: file?.parentId, isSettled: false }
+        runFiles.set(path, file)
+      }
+      if (file.run) open.push(file)
+    }
+    if (open.length === 0) return
+    fresh.sort((x, y) => x.run!.startedAt - y.run!.startedAt)
+    for (const file of fresh) file.parentId = claimCall(workerCalls, file.run!.startedAt)?.agentId
+    open.sort((x, y) => x.run!.startedAt - y.run!.startedAt)
+    await update($, agents, list => mergeRuns(list, open.map(f => ({ run: f.run!, parentId: f.parentId })), at, MAX_AGENTS))
+    for (const file of open) file.isSettled = file.run!.status !== 'running'
+  } catch {
+    // no folder: no external run in this session
+  } finally {
+    isReadingRuns = false
+  }
+}
+
+// A model without an official price adds nothing to the row's cost, and marks it.
+const addCost = (a: AgentRun, model: string, usage: Usage, isRequest: boolean): Partial<AgentRun> => {
+  const cost = costOf(model, usage, isRequest)
+  return cost === null ? { isUnpriced: true } : { costUsd: a.costUsd + cost }
+}
+
+// Tells programs outside the mod how much of the 5-hour limit is used (see usage-file.ts).
+async function shareUsage($: EngineInterface, limits: SessionRateLimit[]): Promise<void> {
+  try {
+    const base = await $.env.get('LOCALAPPDATA')
+    if (!base) return
+    const path = `${base}/${USAGE_FILE}`
+    const text = nextUsage(await $.fs.read(path).catch(() => null), limits, await $.clock.now())
+    if (text) await $.fs.write(path, text)
+  } catch {
+    // the next change of the limit writes it
+  }
 }
 
 // A question or permission prompt is over (or at least something else happened): he is back at work.
@@ -370,6 +445,12 @@ export const register: Register = (on, options) => {
     return started
   })
 
+  // Raised after a turn and when a limit moves a whole point, so an idle session never writes an old figure.
+  on('session.measure', async ($, e, next) => {
+    if (e.changed.includes('rateLimits')) await shareUsage($, e.rateLimits)
+    return next(e)
+  })
+
   on('prompt.submit', async ($, e, next) => {
     const at = await $.clock.now()
     const text = String((e as unknown as { text?: unknown }).text ?? '')
@@ -430,6 +511,11 @@ export const register: Register = (on, options) => {
   })
   on('tool.call', async ($, e, next) => {
     const at = await $.clock.now()
+    // Remembered so that the run it starts is drawn under the agent that started it.
+    if (CMD_TOOLS[e.tool] && startsRun(String((e as unknown as { command?: unknown }).command ?? ''))) {
+      workerCalls.push({ agentId: e.agentId, at })
+      workerCalls.splice(0, workerCalls.length - MAX_CALLS)
+    }
     if (FILE_TOOLS.has(e.tool)) {
       const input = e as unknown as { file_path?: string; notebook_path?: string; path?: string; pattern?: string }
       const target = input.file_path ?? input.notebook_path ?? input.path ?? input.pattern
@@ -543,7 +629,7 @@ export const register: Register = (on, options) => {
               ? {
                   model: usage.model || a.model,
                   tokens: a.tokens + usage.input_tokens + usage.output_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens,
-                  costUsd: a.costUsd + costOf(usage.model || a.model, usage, false),
+                  ...addCost(a, usage.model || a.model, usage, false),
                 }
               : {}),
           }
@@ -584,7 +670,7 @@ export const register: Register = (on, options) => {
         if ((run.stepDone ?? 0) >= (run.stepTotal ?? 0)) run.stepDone = run.stepTotal = run.stepNote = undefined
         return [...list.filter(a => a !== resumed), run]
       }
-      const round = 1 + list.filter(a => e.description && sameTask(a.description, e.description)).length
+      const round = 1 + list.filter(a => !a.vendor && e.description && sameTask(a.description, e.description)).length
       const run: AgentRun = {
         id: started.agentId ?? e.tool_use_id,
         agentId: started.agentId,
@@ -626,7 +712,7 @@ export const register: Register = (on, options) => {
           contextTokens: prompt + (usage.output_tokens || 0),
           contextMax: windowOf(model),
           tokens: a.tokens + prompt + (usage.output_tokens || 0),
-          costUsd: a.costUsd + costOf(model, usage, true),
+          ...addCost(a, model, usage, true),
           steps: a.steps + 1,
         }
       }),
@@ -678,13 +764,13 @@ export const register: Register = (on, options) => {
         return (
           <Box flexDirection="column" gap={1}>
             {isDigging && <Svg source={digSvg(at, touched.names, character)} alt="Claude digging through files" width={DIG_W} height={DIG_H} />}
-            <Svg source={compactSvg(W, list, at, t, character)} alt={`${list.length} agents, ${summaryOf(t)}`} width={W} height={40} />
+            <Svg source={compactSvg(W, list, at, t, character)} alt={`${list.length} agents, ${summaryOf(t)}`} width={W} height={compactHeight(W, t)} />
             {toggleCompact}
           </Box>
         )
       }
       const lines = 1 + (list.length === 0 ? 1 : 0) + (finished.length > 0 ? 1 : 0)
-      const gridH = (isDigging ? DIG_H : 0) + HEADER_H + lines * LINE_H + mainHeight(W) + [...live, ...shownDone].reduce((sum, r) => sum + rowHeight(W, r), 0)
+      const gridH = (isDigging ? DIG_H : 0) + headerHeight(W, t) + lines * LINE_H + mainHeight(W) + [...live, ...shownDone].reduce((sum, r) => sum + rowHeight(W, r), 0)
       const step = indentOf(W, rows)
       // An Svg takes no presses: the fold button lies over the corner its card leaves free.
       const card = (id: string, source: string, alt: string, height: number, fold: boolean | null) => (
@@ -698,7 +784,7 @@ export const register: Register = (on, options) => {
         </Box>
       )
       const agentCard = (r: TreeRow) => {
-        const about = `${roleName(r.run, r.childCount > 0)}, ${modelName(r.run.model)}, ${r.run.status === 'running' ? 'running' : 'finished'}`
+        const about = `${roleName(r.run, r.childCount > 0)}, ${modelOf(r.run)}, ${r.run.status === 'running' ? 'running' : 'finished'}`
         return card(r.run.id, agentSvg(W, r, at, character, step), `${r.run.description}: ${about}`, rowHeight(W, r), r.childCount > 0 ? r.isFolded : null)
       }
       return (
@@ -708,7 +794,7 @@ export const register: Register = (on, options) => {
           ))}
           <Box flexDirection="column" position="absolute" top={0} left={0} right={0}>
             {isDigging && <Svg source={digSvg(at, touched.names, character)} alt="Claude digging through files" width={DIG_W} height={DIG_H} />}
-            <Svg source={headerSvg(W, at, t)} alt={summaryOf(t)} width={W} height={HEADER_H} />
+            <Svg source={headerSvg(W, t)} alt={summaryOf(t)} width={W} height={headerHeight(W, t)} />
             {toggleCompact}
             {card('main', mainSvg(W, main, at, character, step), `${main.title}: main chat, ${main.doneCount} of ${main.childCount} subagents completed`, mainHeight(W), main.childCount > 0 ? isMainFolded : null)}
             {list.length === 0 && <Text dimColor>No subagents yet.</Text>}
@@ -728,6 +814,7 @@ export const register: Register = (on, options) => {
         <Box flexDirection="row">
           <Text dimColor>{l.first}</Text>
           {fold !== null && <Button key={`fold-${id}`} label={`${foldMark(fold)} `} plain onPress={() => toggleFold($, id)} />}
+          {l.mark && <Text color={l.color}>{l.mark}</Text>}
           <Text bold wrap="truncate-end">{l.title}</Text>
         </Box>
         <Text dimColor wrap="truncate-end">{l.next + l.meta}</Text>
@@ -742,8 +829,16 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between">
-          <Text dimColor>{summaryOf(t)}</Text>
+          <Text dimColor>{usageText(t)}</Text>
           {toggleCompact}
+        </Box>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+          {companyCosts(t).map(c => (
+            <Text key={`cost-${c.label}`} color={c.tone[1]}>{`${c.label} ${c.value}`}</Text>
+          ))}
+          <Text key="cost-runtime">{`Runtime ${fmtTime(t.time)}`}</Text>
+          <Text key="cost-total" bold>{`Total ${totalCost(t)}`}</Text>
+          {t.unpriced > 0 && <Text key="cost-note" dimColor>{unpricedNote(t)}</Text>}
         </Box>
         {!p.isCompact && lineRow('main', mainLine(main), main.childCount > 0 ? isMainFolded : null)}
         {list.length === 0 && <Text dimColor>No subagents yet.</Text>}

@@ -83,6 +83,10 @@ export type AgentRun = {
   agentId?: string
   /** The agent that started it; absent when the main chat did, or on a row stored before 0.11.0. */
   parentId?: string
+  /** Another company's model (or a local one) that `ai-workers` ran: its provider name. Absent for Claude's own subagents. */
+  vendor?: string
+  /** Its model has no official price, or its figures are missing: `costUsd` is not the whole cost. */
+  isUnpriced?: boolean
   type: string
   description: string
   model: string

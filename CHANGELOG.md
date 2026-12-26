@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.14.1
+
+- Changed: the cost header of the Agents panel shows the **Runtime** where **Other** was. What other companies' models cost is still in the total, and the small line under the amounts names it.
+
+## 0.14.0
+
+- New: the top of the Agents panel shows the cost of Anthropic, Google and OpenAI models and the total, also when collapsed, in the terminal and in the text for screen readers. A cost counts for the maker of the model, not for the service that ran it; other makers appear as **Other** when they cost anything.
+- New: runs of other companies' models are priced from their tokens at the maker's official API price (cached input at its own price). A charge the service reports wins, and a model on this PC costs nothing. Runs without a known price are counted beside the total: "+ 2 without a price".
+- Fixed: prices of Claude Fable 5.2, Opus 5.6, Opus 4.1 and 4, and cached input of Sonnet 5.6. A Claude model that is not in the price list has no price instead of a guessed one.
+- `ai-workers image` and `video` runs also go under the agent that started them.
+
+## 0.13.0
+
+- New: the used part of the 5-hour limit is written to `%LOCALAPPDATA%/ai-workers/claude-usage.json` when it changes, so that a hook outside the mod can move work to other models near the limit. The file holds the percentage, the reset time and the time of the reading, nothing else.
+
+## 0.12.0
+
+- New: models of other companies, and local ones, that the `ai-workers` command runs are rows in the Agents panel, under the agent that started them. Each vendor has its own pixel creature (Codex a robot, DeepSeek a whale, Antigravity an astronaut, local a llama, any other an alien), colour, dashed border and name badge, whatever the mascot; in the terminal a `◆` and the vendor's name. Their tokens, known costs and time count in the totals. A run with no known cost shows no price, and a running one with no heartbeat for 30 s shows as failed.
+
 ## 0.11.0
 
 - New: the Agents panel is a tree. The main chat is the first card, and every subagent sits under the agent that started it, with connector lines, a role badge, a status pill and "x/y completed". A card with children shows its own cost and the total of its branch. Parents fold. Finished branches move under **Finished**.
