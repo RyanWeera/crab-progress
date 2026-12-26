@@ -349,10 +349,30 @@ test('a big jump in the bar sends him sprinting', async ($, on) => {
   await ui.unmount()
 })
 
-test('/clear plays a banner that goes away', async ($, on) => {
+test('/clear keeps the mascot and plays a banner that goes away', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
-  on('command.run', { command: 'clear' }, () => ({ text: '' }) as never)
+  mock.store(on)
+  mock.env(on, {})
+  on('classic.SessionStart', () => ({}) as never)
+  // the file tree starts over on the same event
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('process.run', () => ({ value: { stdout: '', stderr: '', exitCode: 1 } }) as never)
+  on('fs.list', () => ({ value: [] }))
+  // The engine's /clear: every value the mod set so far is gone, and the classic event follows.
+  const gone = new Set<string>()
+  on('state.get', (_, e, next) => (gone.has(e.key) ? { value: { value: undefined, version: 0 } } : next(e)) as never)
+  on('state.set', (_, e, next) => {
+    gone.delete(e.key)
+    return next(e)
+  })
+  on('command.run', { command: 'clear' }, () => {
+    for (const key of ['char', 'fx']) gone.add(key)
+    return { text: '' } as never
+  })
+  await $.command.run({ command: 'mascot', args: 'frog' } as never)
   await $.command.run({ command: 'clear', args: '' } as never)
+  await $.classic.SessionStart({ source: 'clear' } as never)
   const has = async () => {
     const ui = await $.ui.mount({ plugin: 'crab-progress', surface: 'desktop', ...BAND })
     const found = (await ui.findAll({ type: 'Svg' })).some(s => String(s.props.source).includes('@keyframes a{'))
@@ -362,6 +382,58 @@ test('/clear plays a banner that goes away', async ($, on) => {
   expect(await has()).toBe(true)
   await clock.advance(5_000)
   expect(await has()).toBe(false)
+  const settings = await $.ui.mount({ plugin: 'crab-progress', surface: 'desktop', component: 'Pane', requestId: 'crab-settings', props: PANE_PROPS })
+  expect((await settings.find({ key: 'mascot-frog' }))?.props.variant).toBe('primary')
+  await settings.unmount()
+})
+
+test('/agents-info brings a panel behind another tab to the front, and closes one that shows', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  // As the desktop app has them: a new pane comes to the front, an open one keeps its place.
+  let panes = ['crab-agents', 'filetree']
+  let shown: string | undefined = 'filetree'
+  on('ui.open', (_, e) => {
+    if (!panes.includes(e.id)) {
+      panes.push(e.id)
+      shown = e.id
+    }
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', (_, e) => {
+    panes = panes.filter(id => id !== e.id)
+    if (shown === e.id) shown = panes.at(-1)
+    return { value: undefined }
+  })
+  on('ui.panes', () => ({ value: panes.map(id => ({ id, title: id, isShown: id === shown, isFocused: false, isPlaced: true })) }))
+  const toggle = async () => (await $.command.run({ command: 'agents-info', args: '' } as never)).text
+  expect(await toggle()).toBe('Agents panel opened.')
+  expect(shown).toBe('crab-agents')
+  expect(await toggle()).toBe('Agents panel closed.')
+  expect(panes).toEqual(['filetree'])
+})
+
+test('/filetree refuses a path that is no folder and keeps the tree', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  mock.env(on, {})
+  const titles: string[] = []
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  on('session.surfaces', () => ({ value: ['desktop'] }) as never)
+  on('ui.open', (_, e) => {
+    titles.push(String(e.title))
+    return { value: { isPlaced: true } }
+  })
+  on('process.run', () => ({ value: { stdout: '', stderr: '', exitCode: 1 } }) as never)
+  on('fs.list', () => ({ value: [] }))
+  on('fs.stat', (_, e) => {
+    if (e.path.endsWith('nope')) throw new Error('no such file')
+    return { value: { kind: e.path.endsWith('a.ts') ? 'file' : 'dir', size: 0, mtimeMs: 1, isLink: false } } as never
+  })
+  const show = async (args: string) => (await $.command.run({ command: 'filetree', args } as never)).text
+  expect(await show('src')).toBe('File tree on /p/src.')
+  expect(await show('nope')).toBe('No folder at /p/nope.')
+  expect(await show('a.ts')).toBe('No folder at /p/a.ts.')
+  expect(titles).toEqual(['Files: src'])
+  expect(await show('')).toContain('File tree on /p (follows the cwd)')
 })
 
 test('/compact puts him in a bulldozer that squashes the bar, in every character', async ($, on) => {

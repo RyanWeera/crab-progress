@@ -309,12 +309,12 @@ async function openPane($: EngineInterface): Promise<void> {
   await update($, panel, prev => ({ ...prev, isClosed: false }))
 }
 
-// Opens the agents panel, or closes it when it is up; true when it ends up open.
+// Opens the agents panel, or closes it when it is up; true when it ends up open. A panel behind another
+// tab is closed first and then opened: only a new pane comes to the front (see openSettings in to/).
 async function togglePane($: EngineInterface): Promise<boolean> {
-  if (await isPaneUp($)) {
-    await $.ui.close({ id: PANE })
-    return false
-  }
+  const pane = (await $.ui.panes()).find(p => p.id === PANE && p.isPlaced)
+  if (pane) await $.ui.close({ id: PANE })
+  if (pane?.isShown) return false
   await openPane($)
   return true
 }
@@ -326,6 +326,12 @@ async function isAutonomous($: EngineInterface): Promise<boolean> {
 async function flipAutonomous($: EngineInterface): Promise<void> {
   await $.store.set('isAutonomous', !(await isAutonomous($)))
   await update($, flips, n => n + 1)
+}
+
+// The saved mascot, if there is one.
+async function loadMascot($: EngineInterface): Promise<void> {
+  const saved = await $.store.get('mascot')
+  if (typeof saved === 'string' && (CHARACTERS as string[]).includes(saved)) await update($, char, () => saved as Character)
 }
 
 async function switchTo($: EngineInterface, name: Character): Promise<{ text: string }> {
@@ -405,8 +411,8 @@ export const register: Register = (on, options) => {
     await update($, sess, s => ({ ...s, lastActive: at }))
     await update($, now, () => at)
     // The registrations are independent: made together, they do not hold a session switch one by one.
-    const [saved] = await Promise.all([
-      $.store.get('mascot'),
+    await Promise.all([
+      loadMascot($),
       $.tool.register({
         name: 'progress',
         description:
@@ -447,7 +453,6 @@ export const register: Register = (on, options) => {
       }),
       ...CHARACTERS.filter(name => name !== 'claude').map(name => $.command.register({ name, description: `Turn the mascot into the ${name}` })),
     ])
-    if (typeof saved === 'string' && (CHARACTERS as string[]).includes(saved)) await update($, char, () => saved as Character)
     void openPane($)
     // One timer however many sessions start: a second one would double every redraw for good.
     worldTimer?.cancel()
@@ -487,8 +492,8 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // The engine's own /compact (and the auto one) and /clear: a banner while it runs, then for FX_MS.
-  // A failed banner write never stops or changes the compaction or the clear.
+  // The engine's own /compact (and the auto one): a banner while it runs, then for FX_MS.
+  // A failed banner write never stops or changes the compaction.
   on('session.compact', { trigger: /^(manual|auto|plugin)$/ }, async ($, e, next) => {
     if (e.agentId) return next(e)
     try {
@@ -509,14 +514,17 @@ export const register: Register = (on, options) => {
     }
   })
 
-  on('command.run', { command: 'clear' }, async ($, e, next) => {
+  // After a /clear, which drops every atom and is followed by no `session.start`: the mascot again, and a banner.
+  on('classic.SessionStart', { source: 'clear' }, async ($, e, next) => {
+    const cleared = await next(e)
     try {
+      await loadMascot($)
       const at = await $.clock.now()
       await update($, fx, () => ({ kind: 'clear', at, until: at + FX_MS }))
     } catch {
       // no banner
     }
-    return next(e)
+    return cleared
   })
 
   on('tool.call', { tool: TOOL }, async ($, e) => {
